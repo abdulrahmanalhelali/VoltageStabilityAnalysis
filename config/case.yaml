@@ -1,0 +1,29 @@
+base_study_case_index: 0
+
+pv:
+  enabled: true
+  # * = all loads,
+  # Load*/Load * = any load starting with Load (wildcard)
+  # Load A = specific load named "Load A"
+  load_names: ["Load A"]     # scale these loads. 
+  monitor_bus: "Bus 5"       # PV curve bus
+  factors: [1.0, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30]
+
+line_indices:
+  enabled: true
+  line_filter: "*.ElmLne"    # can later restrict by area
+
+qv:
+  bus_name: "Bus 5"
+  contingency_element: "Line 5-7"
+  q_start: 0.0
+  q_step: -5.0
+  q_min: -300.0
+  tol_mvar: 0.1
+
+contingency:
+  enabled: false
+  element_names: ["Line 1"]  # later: list of N-1 elements
+
+output:
+  folder: "C:/temp/pf_vsi_out"
