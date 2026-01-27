@@ -5,6 +5,7 @@ A comprehensive GUI for controlling voltage stability analyses, viewing results,
 and generating plots from PowerFactory simulations.
 """
 
+from fileinput import filename
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import os
@@ -60,15 +61,28 @@ class VSAnalysisGUI:
 
     # -------------------- Startup Auto-load --------------------
 
-    def _load_scenarios_from_csv(self, filename: str) -> list[str]:
+    def _load_values_from_csv(self, filename: str, preferred_cols: list[str]) -> list[str]:
         out_dir = self.config.get("output", {}).get("folder", "C:/temp/pf_vsi_out")
         path = Path(out_dir) / filename
         if not path.exists():
             return []
+
         df = pd.read_csv(path)
-        if "Scenario" not in df.columns:
-            return []
-        return sorted(df["Scenario"].dropna().astype(str).unique().tolist())
+
+        for col in preferred_cols:
+            if col in df.columns:
+                vals = (
+                    df[col]
+                    .dropna()
+                    .astype(str)
+                    .map(lambda s: s.strip())
+                    .unique()
+                    .tolist()
+                )
+                return sorted([v for v in vals if v])
+
+        return []
+
 
     def autoload_selections_on_startup(self):
         # 1) study cases from PF (if available)
@@ -78,8 +92,12 @@ class VSAnalysisGUI:
             pass
 
         # 2) scenarios from CSVs (works without PF)
-        pv_vals = self._load_scenarios_from_csv("pv_results.csv")
-        qv_vals = self._load_scenarios_from_csv("qv_results.csv")
+        # PV: prefer Bus column if exporter wrote it, else fallback to Scenario
+        pv_vals = self._load_values_from_csv("pv_results.csv", ["Bus", "Scenario"])
+
+        # QV: you may or may not have Bus column; keep Scenario fallback
+        qv_vals = self._load_values_from_csv("qv_results.csv", ["Bus", "Scenario"])
+
 
         self.pv_scenarios = ["(all)"] + pv_vals if pv_vals else ["(all)"]
         self.qv_scenarios = ["(all)"] + qv_vals if qv_vals else ["(all)"]
@@ -485,31 +503,38 @@ class VSAnalysisGUI:
 
         df = pd.read_csv(filepath)
 
-        # Apply scenario filter (if present)
+        # Grouping: prefer Bus if present (multi-bus PV export)
+        group_col = "Bus" if "Bus" in df.columns else ("Scenario" if "Scenario" in df.columns else None)
+        if group_col is None:
+            raise ValueError(f"PV file has no 'Bus' or 'Scenario' column. Found: {df.columns.tolist()}")
+
+        # Scenario dropdown now represents buses (if Bus exists)
         sel_val = self.scenario_var.get()
-        if "Scenario" in df.columns and sel_val and sel_val != "(all)":
-            df = df[df["Scenario"].astype(str) == sel_val]
+        if sel_val and sel_val != "(all)":
+            sel = str(sel_val).strip().casefold()
+            df = df[df[group_col].astype(str).map(lambda s: str(s).strip().casefold()) == sel]
+            
+        if df.empty:
+            raise ValueError(
+                f"No PV rows match selected '{sel_val}' in column '{group_col}'. "
+                f"Available values: {sorted(pd.Series(df[group_col]).dropna().astype(str).unique().tolist())[:20]}"
+            )
 
         self.clear_plot_area()
 
         fig = Figure(figsize=(10, 6), dpi=100)
         ax = fig.add_subplot(111)
 
-        # ---- Choose X axis column (NO fake conversions, NO hardcoded MW) ----
+        # X axis: prefer real Power_MW if present; else Loading_pu
         if "Power_MW" in df.columns:
             x_col = "Power_MW"
         elif "Loading_pu" in df.columns:
             x_col = "Loading_pu"
         else:
-            # last-resort: try to guess something reasonable
             x_col = next((c for c in df.columns if "power" in c.lower() and "mw" in c.lower()), None) \
                 or next((c for c in df.columns if "loading" in c.lower()), None)
 
-        voltage_col = "Voltage_pu" if "Voltage_pu" in df.columns else next(
-            (c for c in df.columns if "volt" in c.lower()),
-            None
-        )
-
+        voltage_col = "Voltage_pu" if "Voltage_pu" in df.columns else next((c for c in df.columns if "volt" in c.lower()), None)
         if not x_col or not voltage_col:
             raise ValueError(f"Need X and Voltage columns. Found: {df.columns.tolist()}")
 
@@ -519,33 +544,31 @@ class VSAnalysisGUI:
         if df.empty:
             raise ValueError("PV data empty after cleaning. Check pv_results.csv formatting.")
 
+        # If it says MW but looks like kW, fix it (safe)
+        is_mw = (x_col == "Power_MW") or ("mw" in x_col.lower())
+        if is_mw and df[x_col].max() > 20000:
+            df[x_col] = df[x_col] / 1000.0
+
         step_col = next((c for c in df.columns if c.lower() in ["step", "index", "n", "point", "iteration"]), None)
 
-        # ---- Plot ----
-        if "Scenario" in df.columns:
-            for scenario in df["Scenario"].dropna().unique():
-                data = df[df["Scenario"] == scenario].copy()
-                data = data.sort_values(step_col) if step_col else data.sort_values(x_col)
-                if len(data) < 2:
-                    continue
-                step = max(1, len(data) // 150)
-                sampled = data.iloc[::step].copy()
-                ax.plot(sampled[x_col], sampled[voltage_col], linewidth=2.5, label=str(scenario).strip(), linestyle='-')
-            ax.legend(loc='best', fontsize=9, framealpha=0.9)
-        else:
-            data = df.sort_values(step_col) if step_col else df.sort_values(x_col)
+        # Plot one curve per Bus (or Scenario fallback)
+        for key in df[group_col].dropna().astype(str).unique():
+            data = df[df[group_col].astype(str) == key].copy()
+            data = data.sort_values(step_col) if step_col else data.sort_values(x_col)
+            if len(data) < 2:
+                continue
             step = max(1, len(data) // 150)
             sampled = data.iloc[::step].copy()
-            ax.plot(sampled[x_col], sampled[voltage_col], linewidth=2.5, linestyle='-')
+            ax.plot(sampled[x_col], sampled[voltage_col], linewidth=2.0, label=str(key).strip(), linestyle="-")
 
-        is_mw = (x_col == "Power_MW") or ("mw" in x_col.lower())
+        ax.legend(loc="best", fontsize=9, framealpha=0.9)
         ax.set_xlabel("Power (MW)" if is_mw else "Loading (pu)", fontsize=11)
         ax.set_ylabel("Voltage (pu)", fontsize=11)
-        ax.set_title("PV Curves (V vs P)" if is_mw else "PV Curves (V vs Loading)", fontsize=13, fontweight='bold')
-        ax.grid(True, alpha=0.3, linestyle='-', linewidth=0.5)
+        ax.set_title("PV Curves (V vs P)" if is_mw else "PV Curves (V vs Loading)", fontsize=13, fontweight="bold")
+        ax.grid(True, alpha=0.3, linestyle="-", linewidth=0.5)
         ax.xaxis.set_major_formatter(ScalarFormatter(useOffset=False))
         ax.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
-        ax.ticklabel_format(style='plain', axis='both')
+        ax.ticklabel_format(style="plain", axis="both")
         fig.tight_layout()
 
         canvas = FigureCanvasTkAgg(fig, master=self.plot_canvas_frame)
@@ -556,6 +579,7 @@ class VSAnalysisGUI:
         self.current_toolbar.update()
         self.current_plot_widget = canvas.get_tk_widget()
         self.status_var.set(f"PV curves plotted from {len(df)} points")
+
 
 
     # -------------------- QV Plot (FIXED: removed qv_bus_combo/var references) --------------------

@@ -140,6 +140,51 @@ def _elmres_get(res, row, col=None):
 
     return _to_float(out)
 
+def _get_elmres_children(res):
+    """Return ElmRes children if res is a container; otherwise return [res] if res is ElmRes."""
+    children = []
+    try:
+        children = res.GetContents("*.ElmRes") or []
+    except Exception:
+        pass
+
+    if not children:
+        try:
+            children = res.GetContents("*.ElmRes", 1) or []
+        except Exception:
+            pass
+
+    if not children:
+        try:
+            if str(res.GetClassName()).lower() == "elmres":
+                children = [res]
+        except Exception:
+            pass
+
+    return children
+
+
+def _find_voltage_col(app, child, bus_obj):
+    """Find column index for bus voltage m:u in an ElmRes child."""
+    # Try PF built-in FindColumn if available
+    try:
+        if hasattr(child, "FindColumn"):
+            idx = child.FindColumn(bus_obj, "m:u")
+            if isinstance(idx, int) and idx >= 0:
+                return idx
+    except Exception:
+        pass
+
+    # Fallback to your existing variable lister
+    try:
+        for v, idx in (list_res_vars(app, child, bus_obj) or []):
+            if str(v).strip().lower() == "m:u":
+                return idx
+    except Exception:
+        pass
+
+    return None
+
 
 def main():
     app = get_app()
@@ -244,146 +289,103 @@ def main():
                     export_specs = pv_cfg.get("export_specs", [])
 
                     if export_specs:
-                        children = pv_res.GetContents("*.ElmRes") or []
-                        if children:
-                            all_pv_data = []
-                            log(app, f"Found {len(children)} child result(s) in {pv_res.loc_name}")
-                            
-                            # DIAGNOSTIC: Check what variables are available in PV results
-                            terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
-                            loads = app.GetCalcRelevantObjects("*.ElmLod") or []
-                            bus5 = by_name(terms, "Bus 5")
+                        pv_res = get_result_file_from_cmd(pv_cmd) or getattr(pv_cmd, "results", None)
+                        if pv_res:
+                            log(app, f"Exporting PV results from: {pv_res.loc_name}")
 
-                            if children:
-                                child = children[0]  # first child
+                            children = _get_elmres_children(pv_res)
+                            log(app, f"[PV] Found {len(children)} ElmRes child(ren)")
 
-                                # ✅ IMPORTANT: load this result file before probing vars
-                                if hasattr(app, "LoadResData"):
-                                    app.LoadResData(child)
-                                else:
-                                    app.ResLoadData(child)
-
-                                log(app, "")
-                                log(app, f"DIAGNOSTIC: PV child '{child.loc_name}':")
-                                
-                                # Check dimensions
-                                n_cols = child.GetNumberOfColumns()
-                                n_rows = child.GetNumberOfRows()
-                                log(app, f"  Dimensions: {n_rows} rows x {n_cols} columns")
-                                
-                                # Sample strategic rows to find non-zero data
-                                sample_rows = [0, 1, n_rows//4, n_rows//2, 3*n_rows//4, n_rows-1]
-                                log(app, f"  Sample data rows (first {min(8, n_cols)} columns):")
-                                for row in sample_rows:
-                                    if row >= n_rows:
-                                        continue
-                                    values = []
-                                    for col_idx in range(min(8, n_cols)):
-                                        try:
-                                            # ResGetData here uses (column_index, row_index)
-                                            val = app.ResGetData(child, col_idx, row)
-                                            if isinstance(val, list):
-                                                if len(val) == 2:
-                                                    values.append(f"[scale={val[0]}, val={val[1]}]")
-                                                else:
-                                                    preview = val[:3]
-                                                    values.append(f"list(len={len(val)}, first3={preview})")
-                                            else:
-                                                values.append(f"{val}")
-                                        except:
-                                            values.append("E")
-                                    log(app, f"    Row {row:2d}: {values}")
-                                
-                                # Show which column is Bus 5 voltage
-                                if bus5:
-                                    log(app, f"  Bus 5 variables:")
-                                    found = list_res_vars(app, child, bus5)
-                                    for v, idx in found:
-                                        # Show sample values from this column
-                                        try:
-                                            samples = []
-                                            for r in (0, n_rows//2, n_rows-1):
-                                                vv = app.ResGetData(child, idx, r)
-                                                if isinstance(vv, list):
-                                                    if len(vv) == 2:
-                                                        samples.append(f"[scale={vv[0]}, val={vv[1]}]")
-                                                    else:
-                                                        samples.append(f"list len={len(vv)} head={vv[:3]}")
-                                                else:
-                                                    samples.append(f"{vv}")
-                                            log(app, f"    {v} -> col {idx}: {samples}")
-                                        except:
-                                            log(app, f"    {v} -> col {idx}")
-                                
-                                log(app, "")
+                            if not children:
+                                log(app, "[PV] No ElmRes children found -> cannot export PV")
                             else:
-                                log(app, "DIAGNOSTIC: No PV children found.")
-
-                            
-                            for child in children:
+                                # Limit to buses that look like "Bus 1", "Bus 2", ...
                                 terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
-                                # bus name comes from YAML (your export_specs name: Bus 5)
-                                bus_name = None
-                                if export_specs and isinstance(export_specs, list):
-                                    bus_name = export_specs[0].get("name", None)
-                                bus_name = bus_name or "Bus 5"
+                                bus_terms = []
+                                for t in terms:
+                                    name = getattr(t, "loc_name", "") or ""
+                                    if re.match(r"(?i)^bus\s*\d+\b", name.strip()):
+                                        bus_terms.append(t)
 
-                                bus_obj = by_name(terms, bus_name)
-                                if not bus_obj:
-                                    log(app, f"[PV] Cannot find ElmTerm '{bus_name}' -> PV export skipped.")
-                                else:
-                                    for child in children:
-                                        log(app, f"[PV] Exporting from child: {child.loc_name}")
-                                        _elmres_load(app, child)
+                                bus_terms = sorted(bus_terms, key=lambda x: getattr(x, "loc_name", ""))
 
-                                        n_rows = child.GetNumberOfRows()
-                                        if n_rows <= 0:
-                                            continue
+                                all_pv_data = []
 
-                                        # Find the voltage column for this bus
-                                        vol_col = None
+                                for child in children:
+                                    log(app, f"[PV] Processing child: {child.loc_name}")
+                                    _elmres_load(app, child)
 
-                                        # Try modern FindColumn if available
-                                        try:
-                                            if hasattr(child, "FindColumn"):
-                                                vol_col = child.FindColumn(bus_obj, "m:u")
-                                        except Exception:
-                                            vol_col = None
+                                    n_rows = child.GetNumberOfRows()
+                                    if n_rows <= 0:
+                                        continue
 
-                                        # Fallback: your existing helper that already worked before
-                                        if vol_col is None or (isinstance(vol_col, int) and vol_col < 0):
-                                            try:
-                                                for v, idx in (list_res_vars(app, child, bus_obj) or []):
-                                                    if str(v).strip().lower() == "m:u":
-                                                        vol_col = idx
-                                                        break
-                                            except Exception:
-                                                vol_col = None
+                                    # Read PV x-axis directly from the result file (no hardcode):
+                                    # In many PF versions: child.GetValue(row) gives the x-axis values.
+                                    x_axis = [_elmres_get(child, r, None) for r in range(n_rows)]
+                                    x_clean = [x for x in x_axis if x is not None]
 
+                                    if not x_clean:
+                                        log(app, f"[PV] No x-axis values readable in '{child.loc_name}'")
+                                        continue
+
+                                    x_max = max(x_clean)
+
+                                    # Decide what x-axis is and fix units:
+                                    # - If it’s huge (e.g., 140000..325000), it’s almost certainly kW → convert to MW.
+                                    # - If it’s ~0..1 (or small), keep it as Loading_pu (still export it).
+                                    is_power_like = x_max > 2.5  # heuristic: loading rarely > ~2.0
+                                    power_mw = [None] * n_rows
+                                    loading_pu = [None] * n_rows
+
+                                    if is_power_like:
+                                        # Unit fix: kW -> MW if values are large
+                                        scale = 1.0
+                                        if x_max > 20000:   # typical kW magnitude for MV networks
+                                            scale = 1.0 / 1000.0
+
+                                        power_mw = [(x * scale) if x is not None else None for x in x_axis]
+
+                                        # Also export a normalized Loading_pu (0..1) from the power axis (no hardcode)
+                                        p_vals = [p for p in power_mw if p is not None]
+                                        pmin, pmax = min(p_vals), max(p_vals)
+                                        denom = (pmax - pmin) if (pmax - pmin) != 0 else 1.0
+                                        loading_pu = [((p - pmin) / denom) if p is not None else None for p in power_mw]
+                                    else:
+                                        # Treat x as Loading_pu
+                                        loading_pu = x_axis
+
+                                    # Export a curve for EACH bus that has a voltage column
+                                    for bus in bus_terms:
+                                        vol_col = _find_voltage_col(app, child, bus)
                                         if vol_col is None:
-                                            log(app, f"[PV] Could not locate voltage column for {bus_name} in '{child.loc_name}'")
                                             continue
 
-                                        # Read x-axis (MW) and y-axis (Voltage)
-                                        for r in range(n_rows):
-                                            p_mw = _elmres_get(child, r, None)       # x-axis (MW in PF PV plot)
-                                            v_pu = _elmres_get(child, r, vol_col)    # voltage column
+                                        bus_name = getattr(bus, "loc_name", "Bus?").strip()
+                                        cont_name = clean_label(child.loc_name).strip()
 
-                                            if p_mw is None or v_pu is None:
+                                        for r in range(n_rows):
+                                            v_pu = _elmres_get(child, r, vol_col)
+                                            if v_pu is None:
                                                 continue
 
-                                            all_pv_data.append({
-                                                "Scenario": clean_label(child.loc_name),
-                                                "Power_MW": p_mw,
+                                            row = {
+                                                "Scenario": f"{bus_name} {cont_name}".strip(),  # keeps your GUI grouping logic
+                                                "Bus": bus_name,
+                                                "Contingency": cont_name,
                                                 "Voltage_pu": v_pu,
-                                            })
+                                            }
+                                            if loading_pu[r] is not None:
+                                                row["Loading_pu"] = loading_pu[r]
+                                            if power_mw[r] is not None:
+                                                row["Power_MW"] = power_mw[r]
 
-                            write_dicts(os.path.join(out_dir, "pv_results.csv"), all_pv_data)
-                            log(app, f"Saved pv_results.csv ({len(all_pv_data)} rows)")
+                                            all_pv_data.append(row)
+
+                                write_dicts(os.path.join(out_dir, "pv_results.csv"), all_pv_data)
+                                log(app, f"Saved pv_results.csv ({len(all_pv_data)} rows)")
                         else:
-                            pv_data = export_elmres(app, pv_res, export_specs)
-                            write_dicts(os.path.join(out_dir, "pv_results.csv"), pv_data)
-                            log(app, f"Saved pv_results.csv ({len(pv_data)} rows)")
+                            log(app, "Warning: No result file found from PV command")
+
                             
                     # Export PV plot
                     pv_plot_path = os.path.join(out_dir, "pv_plot.png")
