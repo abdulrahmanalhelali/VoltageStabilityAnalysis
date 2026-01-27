@@ -32,5 +32,10 @@ importlib.reload(main_mod)
 
 app.PrintPlain("Loaded main.py from: " + main_mod.__file__)
 
-main_mod.main()
+try:
+    main_mod.main()
+except Exception as e:
+    app.PrintPlain(f"\n\n*** ERROR in main(): {type(e).__name__}: {e}")
+    import traceback
+    app.PrintPlain(traceback.format_exc())
 
