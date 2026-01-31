@@ -14,6 +14,21 @@ from src.studies.pf_builtin_vs import (
     export_pf_plot_as_image, create_and_show_plot, configure_command_for_plot_output, list_res_vars
 )
 from src.pf_api.results import snapshot_result_objects, diff_snapshots
+from pathlib import Path
+from src.metrics.vsm_vqvi import compute_vsm_from_pv_csv, compute_vqvi_from_qv_csv
+import pandas as pd
+from src.metrics.vsm_vqvi import postprocess_vqvi_all
+from src.metrics.vqvi_contingency import build_contingencies, run_qv_all_contingencies
+from src.metrics.line_indices_contingency import (
+    run_line_indices_all_contingencies,
+    postprocess_line_indices_all,
+    reorder_line_indices_df,
+    sort_line_indices_by_contingency_then_line,
+)
+
+from src.metrics.vsm_contingency import run_vsm_all_contingencies, postprocess_vsm_all
+
+from src.metrics.pv_postprocess import build_outputs
 
 
 def load_config():
@@ -70,25 +85,20 @@ def find_gen_on_bus(app, bus_term):
             return g
     return None
 
-def total_load_demand_mw(app) -> float:
+def total_load_nominal_mw(app) -> float:
     loads = app.GetCalcRelevantObjects("*.ElmLod") or []
     total = 0.0
-
     for ld in loads:
-        # Use robust try_attr() instead of GetAttribute("m:P")
-        # Common PF measurement attr names for load active power:
-        p = try_attr(ld, [
-            "m:P", "m:Psum", "m:P:bus1", "m:P:term1",
-            "p", "plini", "plini_a", "P"
-        ], default=None)
-
+        # prefer nominal setpoints (do NOT use m:P here)
+        p = try_attr(ld, ["plini", "plini_a", "p", "P"], default=None)
         try:
             if p is not None:
                 total += abs(float(p))
         except Exception:
             pass
-
     return total
+
+
 
 def _to_float(v):
     if v is None:
@@ -185,6 +195,23 @@ def _find_voltage_col(app, child, bus_obj):
 
     return None
 
+def parse_bus_contingency(name: str) -> tuple[str, str]:
+    s = str(name).strip()
+
+    # Bus: "Bus 5"
+    m_bus = re.search(r"(?i)\bBus\s*\d+\b", s)
+    bus = m_bus.group(0).strip() if m_bus else "Bus?"
+
+    # Contingency: remove bus + trailing "P xx MW"
+    cont = re.sub(r"(?i)\bBus\s*\d+\b", "", s).strip()
+    cont = re.sub(r"(?i)\s+P\s*[-+]?\d+(\.\d+)?\s*MW\s*$", "", cont).strip()
+    cont = re.sub(r"\s{2,}", " ", cont).strip()
+
+    # normalize base naming
+    if cont.lower() in ["base", "basecase", "base case", "base_case"]:
+        cont = "Base Case"
+    return bus, cont
+
 
 def main():
     app = get_app()
@@ -240,8 +267,11 @@ def main():
     initial_state = save_network_state(app)
     log(app, f"State saved: {len(initial_state['loads'])} loads, {len(initial_state['generators'])} generators")
 
-    out_dir = cfg["output"]["folder"]
+    out_dir = cfg["output"]["folder"]        # string (used by ensure_dir + os.path.join)
     ensure_dir(out_dir)
+
+    out_path = Path(out_dir)                # Path (used by / operator)
+
 
     # 2) Commands
     ldf = get_command_by_class(app, "ComLdf")
@@ -254,12 +284,27 @@ def main():
         log(app, f"Base load flow rc={rc}")
         if rc != 0:
             raise RuntimeError("Base load flow failed; stop.")
+        test_rows = compute_line_indices(app) or []
+        log(app, f"[LineIdx] Base compute_line_indices() rows = {len(test_rows)}")
+        if test_rows:
+            log(app, f"[LineIdx] Sample keys: {list(test_rows[0].keys())}")
 
+                # >>> CAPTURE P0 HERE (operating point), BEFORE PV/QV change anything <<<
+        p0_mw = total_load_nominal_mw(app)
+        log(app, f"[OPERATING POINT] P0_nominal = {p0_mw:.3f} MW")
+
+        # Optional safety: save a clean post-LDF state you can restore to
+        state_after_ldf = save_network_state(app)
         # 4) Line indices
         if cfg.get("line_indices", {}).get("enabled", False):
             log(app, "Computing line stability indices...")
-            rows = compute_line_indices(app)
-            write_dicts(os.path.join(out_dir, "line_indices.csv"), rows)
+            rows = compute_line_indices(app) or []
+            for r in rows:
+                r["Contingency"] = "Base Case"
+
+            df_li = reorder_line_indices_df(pd.DataFrame(rows))
+            df_li.to_csv(os.path.join(out_dir, "line_indices.csv"), index=False)
+
             log(app, f"Saved line_indices.csv ({len(rows)} lines)")
 
         # 5) PV
@@ -267,13 +312,25 @@ def main():
         if pv_cfg.get("enabled", False):
             log(app, "---- Running built-in PV (ComPvcurves) ----")
             configure_command_for_plot_output(app, pv_cmd, "PV Command")
-
+            
             before = snapshot_result_objects(app)
             
-            base_scaled_demand_mw = total_load_demand_mw(app)
+            base_scaled_demand_mw = total_load_nominal_mw(app)
             log(app, f"[PV] Base scalable demand (from current LF state) = {base_scaled_demand_mw:.3f} MW")
             rc_pv = pv_cmd.Execute()
-            crit_scaled_demand_mw = total_load_demand_mw(app)
+            if(rc_pv == 0):
+                rows_stress = compute_line_indices(app) or []
+                for r in rows_stress:
+                    r["Contingency"] = "PV End State"   # unified naming
+
+                df_pv_end = reorder_line_indices_df(pd.DataFrame(rows_stress))
+                df_pv_end.to_csv(os.path.join(out_dir, "line_indices_pv_end_state.csv"), index=False)
+
+                log(app, f"Saved line_indices_pv_end_state.csv ({len(rows_stress)} lines)")
+            else:  
+                log(app, f"Could not save line_indices_pv_end_state.csv because PV rc_pv={rc_pv}")
+
+            crit_scaled_demand_mw = total_load_nominal_mw(app)
             log(app, f"[PV] Displayed/critical demand (from post-PV state) = {crit_scaled_demand_mw:.3f} MW")
 
             
@@ -368,16 +425,20 @@ def main():
                                             if v_pu is None:
                                                 continue
 
+                                            # Normalize contingency from the child name (strips any "Bus x" if PF puts it there)
+                                            _, cont_name = parse_bus_contingency(child.loc_name)
+
                                             row = {
-                                                "Scenario": f"{bus_name} {cont_name}".strip(),  # keeps your GUI grouping logic
+                                                #"Scenario": bus_name,         # <- clean: Scenario is just Bus for GUI
                                                 "Bus": bus_name,
                                                 "Contingency": cont_name,
-                                                "Voltage_pu": v_pu,
+                                                "Step": r,                     # <- important for sorting
                                             }
-                                            if loading_pu[r] is not None:
-                                                row["Loading_pu"] = loading_pu[r]
                                             if power_mw[r] is not None:
                                                 row["Power_MW"] = power_mw[r]
+                                            if loading_pu[r] is not None:
+                                                row["Loading_pu"] = loading_pu[r]
+                                            row["Voltage_pu"] = v_pu
 
                                             all_pv_data.append(row)
 
@@ -529,11 +590,16 @@ def main():
                                 if v_pu is None or q_mv is None:
                                     continue
 
+                                bus_name, cont_name = parse_bus_contingency(child.loc_name)
                                 all_qv_data.append({
-                                    "Scenario": clean_label(child.loc_name),
-                                    "Voltage_pu": v_pu,
+                                    "Bus": bus_name,
+                                    "Contingency": cont_name,
+                                    "Step": r,
                                     "Q_Mvar": q_mv,
+                                    "Voltage_pu": v_pu,
                                 })
+
+
 
 
 
@@ -549,6 +615,221 @@ def main():
                     if not export_pf_plot_as_image(app, qv_plot_path, "QV"):
                         plot = create_and_show_plot(app, qv_res, "qv")
                         export_pf_plot_as_image(app, qv_plot_path, "QV")
+        # 7) Metrics: VSM from PV, VQVI from QV
+        # -------------------- VSM / VQVI (after PV+QV CSVs exist) --------------------
+        pv_csv = out_path / "pv_results.csv"
+        qv_csv = out_path / "qv_results.csv"
+
+        # VSM (needs pv_results.csv)
+        if pv_csv.exists():
+            try:
+                vsm_df = compute_vsm_from_pv_csv(pv_csv, p0_mw=p0_mw)
+                vsm_df.to_csv(out_path / "vsm_results.csv", index=False)
+                log(app, f"Saved vsm_results.csv ({len(vsm_df)} rows)")
+            except Exception as e:
+                log(app, f"[VSM] Failed: {type(e).__name__}: {e}")
+        else:
+            log(app, f"[VSM] Skipped: missing {pv_csv}")
+
+        # VQVI (needs qv_results.csv)
+        if qv_csv.exists():
+            try:
+                vqvi_df = compute_vqvi_from_qv_csv(qv_csv)
+                log(app, f"[VQVI] Columns: {list(vqvi_df.columns)}")
+                df = pd.read_csv(qv_csv)
+                print(df.columns)
+                print(df["Contingency"].value_counts().head(20))
+
+                vqvi_df.to_csv(out_path / "vqvi_results.csv", index=False)
+                log(app, f"Saved vqvi_results.csv ({len(vqvi_df)} rows)")
+            except Exception as e:
+                log(app, f"[VQVI] Failed: {type(e).__name__}: {e}")
+        else:
+            log(app, f"[VQVI] Skipped: missing {qv_csv}")
+            
+        conts = build_contingencies(
+            app,
+            include_lines=True,
+            include_trafos=True,
+            include_gens=True,
+            include_shunts=False
+        )
+        log(app, f"[VQVI] Built {len(conts)} contingencies (lines+trafos)")
+        
+        # -------------------- VSM for ALL contingencies --------------------
+        try:
+            vsm_all_df, pv_all_df = run_vsm_all_contingencies(
+                app=app,
+                ldf=ldf,
+                pv_cmd=pv_cmd,
+                contingencies=conts,
+                get_result_file_from_cmd=get_result_file_from_cmd,
+                save_network_state_fn=save_network_state,
+                restore_network_state_fn=restore_network_state,
+                log_fn=log,
+                p0_mw=p0_mw,
+                list_res_vars_fn=list_res_vars,
+                export_pv_curves=True,
+            )
+
+            # PV points (all contingencies)
+            pv_all_path = out_path / "pv_results_all_contingencies.csv"
+            pv_all_df.to_csv(pv_all_path, index=False)
+            log(app, f"Saved pv_results_all_contingencies.csv ({len(pv_all_df)} rows)")
+
+            # Ensure VSM types then sort globally by VSM (worst first)
+            if not vsm_all_df.empty:
+                if "Contingency" in vsm_all_df.columns:
+                    vsm_all_df["Contingency"] = vsm_all_df["Contingency"].astype(str).str.strip()
+                if "Bus" in vsm_all_df.columns:
+                    vsm_all_df["Bus"] = vsm_all_df["Bus"].astype(str).str.strip()
+                if "VSM_abs_P" in vsm_all_df.columns:
+                    vsm_all_df["VSM_abs_P"] = pd.to_numeric(vsm_all_df["VSM_abs_P"], errors="coerce")
+
+                vsm_all_df = vsm_all_df.sort_values(["VSM_abs_P", "Contingency", "Bus"], ascending=[True, True, True])
+
+            # Postprocess writes ONLY vsm_all_contingencies.csv + worst files (no *_sorted.csv)
+            ppvsm = postprocess_vsm_all(out_dir, vsm_df=vsm_all_df)
+
+            log(app, f"Saved: {ppvsm['sorted'].name}")               # now vsm_all_contingencies.csv
+            log(app, f"Saved: {ppvsm['worst_per_bus'].name}")
+            log(app, f"Saved: {ppvsm['worst_per_contingency'].name}")
+
+        except Exception as e:
+            log(app, f"[VSM-ALL] Failed: {type(e).__name__}: {e}")
+
+
+
+
+        # -------------------- QV + VQVI for ALL contingencies --------------------
+        try:
+            # Make sure QV command is configured (important if base QV was disabled)
+            configure_command_for_plot_output(app, qv_cmd, "QV Command (ALL)")
+
+            qv_all_df = run_qv_all_contingencies(
+                app=app,
+                ldf=ldf,
+                qv_cmd=qv_cmd,
+                contingencies=conts,
+                get_result_file_from_cmd=get_result_file_from_cmd,
+                save_network_state_fn=save_network_state,
+                restore_network_state_fn=restore_network_state,
+                log_fn=log,
+                include_base_case=True,   # ensures Base Case rows exist
+            )
+
+            qv_all_path = out_path / "qv_results_all_contingencies.csv"
+            qv_all_df.to_csv(qv_all_path, index=False)
+            log(app, f"Saved qv_results_all_contingencies.csv ({len(qv_all_df)} rows)")
+
+            # Compute VQVI from the ALL-QV file (consistent pipeline)
+            vqvi_all_df = compute_vqvi_from_qv_csv(qv_all_path)
+
+            # Always sort by Contingency (then worst first)
+            if not vqvi_all_df.empty:
+                if "Contingency" in vqvi_all_df.columns:
+                    vqvi_all_df["Contingency"] = vqvi_all_df["Contingency"].astype(str).str.strip()
+                if "Bus" in vqvi_all_df.columns:
+                    vqvi_all_df["Bus"] = vqvi_all_df["Bus"].astype(str).str.strip()
+                if "VQVI" in vqvi_all_df.columns:
+                    vqvi_all_df["VQVI"] = pd.to_numeric(vqvi_all_df["VQVI"], errors="coerce")
+                vqvi_all_df = vqvi_all_df.sort_values(
+                    ["Contingency", "VQVI", "Bus"],
+                    ascending=[True, True, True]
+                )
+
+            vqvi_all_path = out_path / "vqvi_all_contingencies.csv"
+            vqvi_all_df.to_csv(vqvi_all_path, index=False)
+            log(app, f"Saved vqvi_all_contingencies.csv ({len(vqvi_all_df)} rows)")
+
+            # ---- VQVI base (consistent): extract Base Case rows from ALL ----
+            if "Contingency" in vqvi_all_df.columns:
+                base_vqvi = vqvi_all_df[vqvi_all_df["Contingency"].astype(str).str.strip() == "Base Case"].copy()
+                if not base_vqvi.empty:
+                    base_vqvi.to_csv(out_path / "vqvi_results.csv", index=False)
+                    log(app, f"Saved vqvi_results.csv (Base Case) ({len(base_vqvi)} rows)")
+
+            # ---- worst outputs (NO extra *_sorted.csv) ----
+            # Worst contingency per Bus (min VQVI)
+            if not vqvi_all_df.empty and {"Bus", "VQVI"}.issubset(vqvi_all_df.columns):
+                d = vqvi_all_df.dropna(subset=["VQVI"]).copy()
+                if not d.empty:
+                    idx = d.groupby("Bus")["VQVI"].idxmin()
+                    worst_per_bus = d.loc[idx].sort_values(["Bus", "VQVI"], ascending=[True, True])
+                    worst_per_bus.to_csv(out_path / "vqvi_worst_per_bus.csv", index=False)
+                    log(app, f"Saved vqvi_worst_per_bus.csv ({len(worst_per_bus)} rows)")
+
+            # Worst Bus per Contingency (min VQVI)
+            if not vqvi_all_df.empty and {"Contingency", "VQVI"}.issubset(vqvi_all_df.columns):
+                d = vqvi_all_df.dropna(subset=["VQVI"]).copy()
+                if not d.empty:
+                    idx = d.groupby("Contingency")["VQVI"].idxmin()
+                    worst_per_cont = d.loc[idx].sort_values(["Contingency", "VQVI"], ascending=[True, True])
+                    worst_per_cont.to_csv(out_path / "vqvi_worst_per_contingency.csv", index=False)
+                    log(app, f"Saved vqvi_worst_per_contingency.csv ({len(worst_per_cont)} rows)")
+
+        except Exception as e:
+            log(app, f"[QV/VQVI-ALL] Failed: {type(e).__name__}: {e}")
+
+            
+        # -------------------- Line Indices for ALL contingencies --------------------
+        
+        li_df = run_line_indices_all_contingencies(
+            app=app,
+            ldf=ldf,
+            contingencies=conts,
+            save_network_state_fn=save_network_state,
+            restore_network_state_fn=restore_network_state,
+            log_fn=log,
+        )
+
+        li_df.to_csv(out_path / "line_indices_all_contingencies.csv", index=False)
+        log(app, f"Saved line_indices_all_contingencies.csv ({len(li_df)} rows)")
+        
+        li_path = out_path / "line_indices_all_contingencies.csv"
+        # Sort line_indices_all_contingencies.csv in-place by Contingency (then RiskScore desc)
+        if not li_df.empty:
+            li_df = li_df.copy()
+            if "Contingency" in li_df.columns:
+                li_df["Contingency"] = li_df["Contingency"].astype(str).str.strip()
+
+            # Ensure there is a RiskScore
+            idx_cols = [c for c in ["FVSI", "LQP", "NLSI"] if c in li_df.columns]
+            for c in idx_cols:
+                li_df[c] = pd.to_numeric(li_df[c], errors="coerce")
+            if "RiskScore" not in li_df.columns:
+                li_df["RiskScore"] = li_df[idx_cols].max(axis=1, skipna=True) if idx_cols else pd.NA
+            else:
+                li_df["RiskScore"] = pd.to_numeric(li_df["RiskScore"], errors="coerce")
+
+            # Normalize line name column for worst-per-line export
+            if "line" not in li_df.columns:
+                for cand in ["line_name", "Line", "LineName", "Name"]:
+                    if cand in li_df.columns:
+                        li_df["line"] = li_df[cand].astype(str).str.strip()
+                        break
+
+            li_df = sort_line_indices_by_contingency_then_line(li_df)
+            li_df.to_csv(out_path / "line_indices_all_contingencies.csv", index=False)
+
+            # Worst per contingency (max RiskScore)
+            if {"Contingency", "RiskScore"}.issubset(li_df.columns):
+                d = li_df.dropna(subset=["RiskScore"]).copy()
+                if not d.empty:
+                    idx = d.groupby("Contingency")["RiskScore"].idxmax()
+                    worst_c = d.loc[idx].sort_values(["Contingency", "RiskScore"], ascending=[True, False])
+                    worst_c.to_csv(out_path / "line_indices_worst_per_contingency.csv", index=False)
+
+            # Worst per line (max RiskScore)
+            if {"line", "RiskScore"}.issubset(li_df.columns):
+                d = li_df.dropna(subset=["RiskScore"]).copy()
+                if not d.empty:
+                    idx = d.groupby("line")["RiskScore"].idxmax()
+                    worst_l = d.loc[idx].sort_values(["RiskScore"], ascending=[False])
+                    worst_l.to_csv(out_path / "line_indices_worst_per_line.csv", index=False)
+
+
+
 
     finally:
         log(app, "\n" + "=" * 60)

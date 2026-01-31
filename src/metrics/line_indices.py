@@ -1,3 +1,10 @@
+"""
+Line stability indices calculation module.
+
+Computes FVSI (Fast Voltage Stability Index), LQP, and NLSI indices
+for all lines in the network based on load flow solution.
+"""
+
 import math
 from src.pf_api.extract import (
     get_terminals_of_line,
@@ -17,8 +24,18 @@ from src.metrics.nlsi import compute_nlsi
 
 def compute_line_indices(app):
     """
-    Runs on the CURRENT solved load-flow snapshot.
-    Returns list of dict rows for CSV.
+    Compute voltage stability indices for all network lines.
+    
+    Calculates FVSI, LQP, and NLSI for each line based on current load flow
+    solution. Indices provide screening measures for voltage stability.
+    Higher values generally indicate worse stability margin.
+    
+    Args:
+        app: PowerFactory application handle
+        
+    Returns:
+        list[dict]: Rows with line names, terminals, voltages, impedances,
+                    power flows, and index values (FVSI, LQP, NLSI)
     """
     Sbase = get_system_sbase_mva(app)
 

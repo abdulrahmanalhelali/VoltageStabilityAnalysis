@@ -1,3 +1,10 @@
+"""
+CSV export utilities for analysis results.
+
+Functions for ensuring output directories exist and writing result dictionaries
+to CSV files with stable field ordering.
+"""
+
 import csv
 from pathlib import Path
 

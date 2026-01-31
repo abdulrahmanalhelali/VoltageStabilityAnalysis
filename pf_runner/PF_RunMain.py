@@ -16,6 +16,8 @@ import powerfactory as pf
 app = pf.GetApplication()
 app.ClearOutputWindow()
 app.PrintPlain("PF_RunMain starting (FORCED RELOAD)...")
+app.PrintPlain(f"Python executable: {sys.executable}")
+app.PrintPlain(f"Python version: {sys.version}")
 
 PROJECT_ROOT = r"X:\Visual Studio Code Projects\Python\Analysis of Voltage Stability"
 if PROJECT_ROOT not in sys.path:
