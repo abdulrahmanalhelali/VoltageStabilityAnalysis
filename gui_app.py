@@ -19,6 +19,8 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import ScalarFormatter
 import re
 import numpy as np
+import matplotlib.pyplot as plt
+
 
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent
@@ -42,6 +44,9 @@ class VSAnalysisGUI:
 
         self.current_toolbar = None
         self.current_plot_widget = None
+        self.compare_current_toolbar = None
+        self.compare_current_plot_widget = None
+
         self.study_case_names = []
 
         # Defaults to avoid getattr() surprises
@@ -69,10 +74,9 @@ class VSAnalysisGUI:
         status_bar = ttk.Label(root, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
-
-    # -------------------- Startup Auto-load --------------------
     
     # --- CREATE METRICS TAB ---
+    
     def create_metrics_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="📊 Results & Metrics")
@@ -238,77 +242,8 @@ class VSAnalysisGUI:
                 return sorted([v for v in vals if v])
 
         return []
+    
 
-
-    # ==================== Comparison Tab (NEW) ====================
-
-    def create_comparison_tab(self):
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="🧩 Comparison")
-
-        # Controls (filter + reload + export)
-        ctrl = ttk.Frame(tab)
-        ctrl.pack(fill="x", padx=10, pady=8)
-
-        ttk.Label(ctrl, text="Contingency filter:").pack(side="left", padx=(0, 6))
-        self.compare_contingency_var = tk.StringVar(value="(all)")
-        self.compare_contingency_combo = ttk.Combobox(
-            ctrl, textvariable=self.compare_contingency_var, values=["(all)"], width=45, state="readonly"
-        )
-        self.compare_contingency_combo.pack(side="left")
-
-        ttk.Label(ctrl, text="Max rows:").pack(side="left", padx=(16, 6))
-        self.compare_max_rows_var = tk.IntVar(value=2000)
-        ttk.Spinbox(ctrl, from_=100, to=200000, increment=100, textvariable=self.compare_max_rows_var, width=10).pack(side="left")
-
-        ttk.Button(ctrl, text="Reload", command=self._reload_comparison_views).pack(side="right")
-        ttk.Button(ctrl, text="Export current view…", command=self._export_current_comparison_view).pack(side="right", padx=(0, 8))
-
-        # Sub-tabs
-        self.compare_sub = ttk.Notebook(tab)
-        self.compare_sub.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-
-        self._compare_views = {}      # title -> {tree, label, compute_fn}
-        self._compare_last_df = {}    # title -> df last computed (unfiltered or filtered)
-
-        self._build_computed_view(self.compare_sub, "Contingency Summary", self._compute_contingency_summary_df)
-        self._build_computed_view(self.compare_sub, "Bus Comparison (VSM + VQVI)", self._compute_bus_comparison_df)
-        self._build_computed_view(self.compare_sub, "Line Comparison (Indices + RiskScore)", self._compute_line_comparison_df)
-
-        # Reload when filter changes
-        self.compare_contingency_var.trace_add("write", lambda *_: self._reload_comparison_views())
-
-        # Initial populate
-        self._update_compare_contingency_values()
-        self._reload_comparison_views()
-
-    def _build_computed_view(self, notebook: ttk.Notebook, title: str, compute_fn):
-        page = ttk.Frame(notebook)
-        notebook.add(page, text=title)
-
-        top = ttk.Frame(page)
-        top.pack(fill="x", padx=8, pady=6)
-
-        path_label = ttk.Label(top, text="(computed)")
-        path_label.pack(side="left")
-
-        tree_frame = ttk.Frame(page)
-        tree_frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-
-        tree = ttk.Treeview(tree_frame, show="headings")
-        ysb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-        xsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
-
-        tree.grid(row=0, column=0, sticky="nsew")
-        ysb.grid(row=0, column=1, sticky="ns")
-        xsb.grid(row=1, column=0, sticky="ew")
-        tree_frame.rowconfigure(0, weight=1)
-        tree_frame.columnconfigure(0, weight=1)
-
-        ttk.Button(top, text="Reload this view", command=lambda: self._reload_one_comparison_view(title)).pack(side="right")
-
-        self._compare_views[title] = {"tree": tree, "label": path_label, "compute_fn": compute_fn}
 
     # ---------- IO helpers ----------
 
@@ -350,39 +285,409 @@ class VSAnalysisGUI:
             df["Contingency"] = "Base Case"
         return df
 
-    def _update_compare_contingency_values(self):
-        # union of contingencies found in vsm/vqvi/line indices exports
-        conts = set()
+    # ---------- VSM helpers ----------
+    
+    def _annotate_bar_tip_two_lines(
+        self,
+        ax,
+        rect,
+        top_text: str,
+        bottom_text: str,
+        y_max: float,
+        fontsize: int = 7,
+        rotation: float = 0.0,
+    ):
+        h = float(rect.get_height())
+        if np.isnan(h):
+            return
 
-        vsm = self._load_vsm_for_compare()
-        if vsm is not None and "Contingency" in vsm.columns:
-            conts |= set(vsm["Contingency"].dropna().map(self._norm_cont).unique())
+        x = rect.get_x() + rect.get_width() / 2.0
 
-        vqvi = self._load_vqvi_for_compare()
-        if vqvi is not None and "Contingency" in vqvi.columns:
-            conts |= set(vqvi["Contingency"].dropna().map(self._norm_cont).unique())
+        pad_out = 0.02 * y_max if y_max > 0 else 0.02
+        pad_in  = 0.03 * y_max if y_max > 0 else 0.03
 
-        li = self._load_line_indices_for_compare()
-        if li is not None and "Contingency" in li.columns:
-            conts |= set(li["Contingency"].dropna().map(self._norm_cont).unique())
+        small = (h <= 0) or (abs(h) < 2.5 * pad_in)
 
-        conts = sorted([c for c in conts if c])
-        vals = ["(all)"] + conts if conts else ["(all)"]
+        if small:
+            ax.text(
+                x, h + pad_out,
+                f"{top_text}\n{bottom_text}",
+                ha="center", va="bottom",
+                fontsize=fontsize,
+                rotation=rotation,
+            )
+        else:
+            ax.text(
+                x, h + pad_out,
+                top_text,
+                ha="center", va="bottom",
+                fontsize=fontsize,
+                rotation=rotation,
+            )
+            ax.text(
+                x, h - pad_in,
+                bottom_text,
+                ha="center", va="top",
+                fontsize=fontsize,
+                rotation=rotation,
+            )
 
-        self.compare_contingency_combo["values"] = vals
-        if self.compare_contingency_var.get() not in vals:
-            self.compare_contingency_var.set("(all)")
+            
+    def _pick_vsm_value_col(self, df: pd.DataFrame) -> str | None:
+        # extend as needed based on your exports
+        return self._pick_first_existing(df, ["VSM_abs_P", "VSM", "VSM_abs", "VSM_abs_Q"])
+    
+    # ---------- Line Indices helpers ----------
+    def _line_indices_all_pivots(self, df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+        """
+        Returns pivots for each metric: metric -> (lines x contingencies).
+        Uses WORST = max across duplicates.
+        """
+        metrics = ["FVSI", "LQP", "NLSI"]
+        out = {}
+        for m in metrics:
+            if m not in df.columns:
+                continue
+            piv = df.pivot_table(index="line", columns="Contingency", values=m, aggfunc="max")
+            out[m] = piv
+        return out
+
+
+    def _severity_normalize(self, piv: pd.DataFrame, critical: float = 1.0) -> pd.DataFrame:
+        """
+        Convert values to severity in [0,1] using a critical threshold.
+        severity = clip(value/critical, 0, 1)
+        """
+        if critical <= 0:
+            return piv
+        s = piv / float(critical)
+        return s.clip(lower=0.0, upper=1.0)
+    
+    
+    def _line_indices_pivots_3(self, df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+        """metric -> pivot(lines x contingencies), WORST=max for duplicates."""
+        metrics = ["FVSI", "LQP", "NLSI"]
+        out: dict[str, pd.DataFrame] = {}
+        for m in metrics:
+            if m in df.columns:
+                out[m] = df.pivot_table(index="line", columns="Contingency", values=m, aggfunc="max")
+        return out
+
+
+    def _severity_normalize(self, piv: pd.DataFrame, critical: float = 1.0) -> pd.DataFrame:
+        """Map to [0..1] severity so colors are comparable across indices."""
+        if critical <= 0:
+            return piv
+        s = piv / float(critical)
+        return s.clip(lower=0.0, upper=1.0)
+
+
+    def _common_line_order(self, pivs: dict[str, pd.DataFrame]) -> list[str]:
+        """Order lines by worst-of-any-metric, worst first."""
+        keys = [k for k in ["FVSI", "LQP", "NLSI"] if k in pivs]
+        if not keys:
+            return []
+
+        worst_df = pd.DataFrame({k: pivs[k].max(axis=1, skipna=True) for k in keys})
+        worst_any = worst_df.max(axis=1, skipna=True).fillna(-np.inf)
+        return worst_any.sort_values(ascending=False).index.astype(str).tolist()
+
+
+    def _common_cont_order(self, pivs: dict[str, pd.DataFrame]) -> list[str]:
+        """Order contingencies by worst-of-any-metric, worst first."""
+        keys = [k for k in ["FVSI", "LQP", "NLSI"] if k in pivs]
+        if not keys:
+            return []
+
+        cont_df = pd.DataFrame({k: pivs[k].max(axis=0, skipna=True) for k in keys})
+        worst_any = cont_df.max(axis=1, skipna=True).fillna(-np.inf)
+        return worst_any.sort_values(ascending=False).index.astype(str).tolist()
+
+
+    
+
+    def _plot_line_indices_triplet_heatmap(
+        self,
+        pivs: dict[str, pd.DataFrame],
+        critical: float = 1.0,   # values are normalized by this, then clipped to [0..1]
+    ) -> Figure:
+        # --- Validate & keep only present metrics in a stable order ---
+        keys = [k for k in ["FVSI", "LQP", "NLSI"] if k in pivs and isinstance(pivs[k], pd.DataFrame)]
+        if not keys:
+            raise ValueError("No FVSI/LQP/NLSI pivot tables provided to _plot_line_indices_triplet_heatmap().")
+
+        pivs = {k: pivs[k].copy() for k in keys}
+
+        # --- Build a consistent line/contingency order (worst-first) ---
+        line_order = self._common_line_order(pivs)
+        cont_order = self._common_cont_order(pivs)
+
+        # Fallbacks if helpers return nothing (or all NaNs)
+        if not line_order:
+            all_lines = set()
+            for p in pivs.values():
+                all_lines |= set(p.index.astype(str))
+            line_order = sorted(all_lines)
+
+        if not cont_order:
+            # keep first-seen order across pivots
+            seen = set()
+            cont_order = []
+            for p in pivs.values():
+                for c in list(p.columns):
+                    if c not in seen:
+                        seen.add(c)
+                        cont_order.append(c)
+
+        # --- Align all pivots to the same shape and numeric dtype ---
+        aligned: dict[str, pd.DataFrame] = {}
+        for k, p in pivs.items():
+            a = p.reindex(index=line_order, columns=cont_order)
+            # robust numeric coercion
+            a = a.apply(pd.to_numeric, errors="coerce")
+
+            # normalize to severity in [0..1] so all panels share the same color scale
+            if critical and critical > 0:
+                a = (a / float(critical)).clip(lower=0.0, upper=1.0)
+
+            aligned[k] = a
+
+        lines = [str(x) for x in line_order]
+        conts = [str(x) for x in cont_order]
+
+        # --- Create figure + gridspec (with fallback) ---
+        n_panels = len(keys)
+        try:
+            fig = Figure(figsize=(14, 7), dpi=100, constrained_layout=True)
+        except TypeError:
+            fig = Figure(figsize=(14, 7), dpi=100)
+            try:
+                fig.set_constrained_layout(True)
+            except Exception:
+                pass
+
+        try:
+            gs = fig.add_gridspec(1, n_panels + 1, width_ratios=[1] * n_panels + [0.05], wspace=0.10)
+        except Exception:
+            from matplotlib.gridspec import GridSpec
+            gs = GridSpec(1, n_panels + 1, figure=fig, width_ratios=[1] * n_panels + [0.05], wspace=0.10)
+
+        axes = [fig.add_subplot(gs[0, i]) for i in range(n_panels)]
+        cax = fig.add_subplot(gs[0, n_panels])
+
+        # Colormap (Matplotlib >= 3.8)
+        cmap = plt.colormaps["viridis"]
+        try:
+            cmap = cmap.copy()
+        except Exception:
+            pass
+        try:
+            cmap.set_bad("#eeeeee")
+        except Exception:
+            pass
+
+
+        vmin, vmax = 0.0, 1.0  # because we clipped to [0..1] above
+
+        # tick density helpers
+        def set_sparse_xticklabels(ax, labels, max_labels=18):
+            n = len(labels)
+            ax.set_xticks(list(range(n)))
+            if n <= max_labels:
+                ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+            else:
+                step = max(1, n // max_labels)
+                out = [lab if (i % step == 0) else "" for i, lab in enumerate(labels)]
+                ax.set_xticklabels(out, rotation=45, ha="right", fontsize=8)
+
+        def set_sparse_yticklabels(ax, labels, max_labels=60):
+            n = len(labels)
+            ax.set_yticks(list(range(n)))
+            if n <= max_labels:
+                ax.set_yticklabels(labels, fontsize=8)
+            else:
+                step = max(1, n // max_labels)
+                out = [lab if (i % step == 0) else "" for i, lab in enumerate(labels)]
+                ax.set_yticklabels(out, fontsize=8)
+
+        im_for_cbar = None
+
+        for ax, k in zip(axes, keys):
+            p = aligned[k]
+            mat = np.ma.masked_invalid(p.to_numpy(dtype=float))
+
+            im = ax.imshow(
+                mat,
+                aspect="auto",
+                interpolation="nearest",
+                cmap=cmap,
+                vmin=vmin,
+                vmax=vmax,
+            )
+            if im_for_cbar is None:
+                im_for_cbar = im
+
+            ax.set_title(k, fontweight="bold", fontsize=13)
+            set_sparse_xticklabels(ax, conts, max_labels=18)
+
+            if ax is axes[0]:
+                set_sparse_yticklabels(ax, lines, max_labels=60)
+            else:
+                ax.set_yticks(list(range(len(lines))))
+                ax.set_yticklabels([""] * len(lines))
+
+            # light cell grid (can be expensive if huge; remove if performance suffers)
+            ax.set_xticks(np.arange(-0.5, len(conts), 1), minor=True)
+            ax.set_yticks(np.arange(-0.5, len(lines), 1), minor=True)
+            ax.grid(which="minor", linewidth=0.3, alpha=0.25)
+            ax.tick_params(which="minor", bottom=False, left=False)
+
+        # one shared colorbar
+        cb = fig.colorbar(im_for_cbar, cax=cax)
+        cb.set_label("")  # keep empty as you wanted
+
+        fig.suptitle("Line Indices — Lines × Contingencies", fontweight="bold", fontsize=14)
+        fig.text(0.5, 0.02, "Contingency", ha="center", fontsize=11)
+        fig.text(0.01, 0.5, "Line", va="center", rotation="vertical", fontsize=11)
+
+        return fig
+
+
+
+
+    def _plot_line_indices_3panel_worstcase_per_line(self, pivs: dict[str, pd.DataFrame]) -> Figure:
+        keys = [k for k in ["FVSI", "LQP", "NLSI"] if k in pivs]
+        if not keys:
+            raise ValueError("No FVSI/LQP/NLSI data to plot.")
+
+        line_order = self._common_line_order(pivs)
+        fig = Figure(figsize=(18, 7), dpi=100)
+
+        for i, k in enumerate(keys, 1):
+            ax = fig.add_subplot(1, len(keys), i)
+            piv = pivs[k].reindex(index=line_order)
+
+            worst_val = piv.max(axis=1, skipna=True)
+            worst_cont = piv.idxmax(axis=1)
+
+            # keep the same line ordering across panels (already worst-any first)
+            y = worst_val.values
+            lines = worst_val.index.astype(str).tolist()
+
+            x = list(range(len(lines)))
+            bars = ax.bar(x, y)
+
+            ax.set_title(f"Worst Contingency per Line — {k}", fontweight="bold")
+            ax.set_xlabel("Line")
+            ax.set_ylabel(f"{k} (larger = worse)")
+            ax.grid(True, axis="y", alpha=0.2)
+
+            # x labels (skip if too many)
+            ax.set_xticks(x)
+            if len(lines) <= 60:
+                ax.set_xticklabels(lines, rotation=45, ha="right", fontsize=8)
+            else:
+                step_lbl = max(1, len(lines) // 60)
+                labels = [ln if (j % step_lbl == 0) else "" for j, ln in enumerate(lines)]
+                ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+
+            y_max = float(np.nanmax(y)) if len(y) else 1.0
+            if y_max > 0:
+                ax.set_ylim(0, y_max * 1.35)
+
+            # annotate (downsample if huge)
+            max_annot = 120
+            step_annot = 1 if len(lines) <= max_annot else max(1, len(lines) // max_annot)
+
+            for j, rect in enumerate(bars):
+                if j % step_annot != 0:
+                    continue
+                v = y[j]
+                if pd.isna(v):
+                    continue
+                cont = str(worst_cont.iloc[j])
+                self._annotate_bar_tip_two_lines(
+                    ax, rect,
+                    top_text=cont,              # contingency above tip
+                    bottom_text=f"{float(v):.4f}",  # value below tip (inside near top) or both above if small
+                    y_max=y_max,
+                    fontsize=7,
+                )
+
+        fig.tight_layout()
+        return fig
+
+
+    def _plot_line_indices_3panel_worst_line_per_contingency(self, pivs: dict[str, pd.DataFrame]) -> Figure:
+        keys = [k for k in ["FVSI", "LQP", "NLSI"] if k in pivs]
+        if not keys:
+            raise ValueError("No FVSI/LQP/NLSI data to plot.")
+
+        cont_order = self._common_cont_order(pivs)
+        fig = Figure(figsize=(18, 7), dpi=100)
+
+        for i, k in enumerate(keys, 1):
+            ax = fig.add_subplot(1, len(keys), i)
+            piv = pivs[k].reindex(columns=cont_order)
+
+            max_vals = piv.max(axis=0, skipna=True)
+            max_line = piv.idxmax(axis=0)
+
+            conts = max_vals.index.astype(str).tolist()
+            y = max_vals.values
+
+            x = list(range(len(conts)))
+            bars = ax.bar(x, y)
+
+            ax.set_title(f"Worst Line per Contingency — {k}", fontweight="bold")
+            ax.set_xlabel("Contingency")
+            ax.set_ylabel(f"{k} (larger = worse)")
+            ax.grid(True, axis="y", alpha=0.2)
+
+            ax.set_xticks(x)
+            ax.set_xticklabels(conts, rotation=45, ha="right", fontsize=8)
+
+            y_max = float(np.nanmax(y)) if len(y) else 1.0
+            if y_max > 0:
+                ax.set_ylim(0, y_max * 1.35)
+
+            # annotate (downsample if many contingencies)
+            max_annot = 80
+            step_annot = 1 if len(conts) <= max_annot else max(1, len(conts) // max_annot)
+
+            for j, rect in enumerate(bars):
+                if j % step_annot != 0:
+                    continue
+                v = y[j]
+                if pd.isna(v):
+                    continue
+                ln = str(max_line.iloc[j])
+                self._annotate_bar_tip_two_lines(
+                    ax, rect,
+                    top_text=ln,                  # line above tip
+                    bottom_text=f"{float(v):.4f}", # value below tip (inside) or both above if small
+                    y_max=y_max,
+                    fontsize=7,
+                    rotation=45,
+                )
+
+        fig.tight_layout()
+        return fig
+
+
+
 
     # ---------- Load metric bundles ----------
-
+    
     def _load_vsm_for_compare(self) -> pd.DataFrame | None:
-        # prefer vsm_results.csv (your current output)
-        for name in ["vsm_results.csv", "vsm_all_contingencies.csv"]:
+        # prefer all-contingencies (more useful for comparison)
+        for name in ["vsm_all_contingencies.csv", "vsm_results.csv"]:
             df = self._safe_read_csv(name)
             if df is not None and not df.empty:
                 df = self._ensure_bus_cont(df)
                 return df
         return None
+
 
     def _load_vqvi_for_compare(self) -> pd.DataFrame | None:
         # prefer raw all-contingencies; fallback to sorted
@@ -405,14 +710,15 @@ class VSAnalysisGUI:
                 base["Contingency"] = "Base Case"
             base["__source"] = "line_indices.csv"
             frames.append(base)
-
+            
+        """
         stressed = self._safe_read_csv("line_indices_pv_end_state.csv")
         if stressed is not None and not stressed.empty:
             if "Contingency" not in stressed.columns:
                 stressed["Contingency"] = "PV End State"
             stressed["__source"] = "line_indices_pv_end_state.csv"
             frames.append(stressed)
-
+        """
         allc = self._safe_read_csv("line_indices_all_contingencies.csv")
         if allc is not None and not allc.empty:
             if "Contingency" not in allc.columns:
@@ -435,245 +741,628 @@ class VSAnalysisGUI:
         if "line" in li.columns:
             li["line"] = li["line"].astype(str).str.strip()
 
-        # Compute RiskScore (max of available indices) if missing
-        idx_cols = [c for c in ["FVSI", "LQP", "NLSI"] if c in li.columns]
-        self._coerce_numeric(li, idx_cols)
-        if "RiskScore" not in li.columns:
-            li["RiskScore"] = li[idx_cols].max(axis=1, skipna=True) if idx_cols else pd.NA
-
         return li
 
-    # ---------- Table rendering ----------
+    # ==================== Comparison Tab (PLOTS) ====================
 
-    def _load_df_into_tree(self, df: pd.DataFrame, tree: ttk.Treeview, label: ttk.Label, title: str):
-        # Apply contingency filter
-        sel = (self.compare_contingency_var.get() or "(all)").strip()
-        if sel != "(all)" and "Contingency" in df.columns:
-            df = df[df["Contingency"].astype(str).map(self._norm_cont) == sel]
+    def create_comparison_tab(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="🧩 Comparison")
 
-        # row limit for performance
-        total = len(df)
-        max_rows = max(100, int(self.compare_max_rows_var.get() or 2000))
-        shown_df = df.head(max_rows).copy()
+        ctrl = ttk.LabelFrame(tab, text="Comparison Plot Controls", padding=10)
+        ctrl.pack(fill=tk.X, padx=10, pady=10)
 
-        # Update label
-        label.config(text=f"{title}  |  rows shown: {len(shown_df)} / {total}  |  filter: {sel}")
-
-        # Fill tree
-        tree.delete(*tree.get_children())
-        if shown_df.empty:
-            tree["columns"] = ["Status"]
-            tree.heading("Status", text="Status")
-            tree.column("Status", width=900, anchor="w")
-            tree.insert("", "end", values=["No rows after filtering."])
-            return
-
-        cols = list(shown_df.columns)
-        tree["columns"] = cols
-        for c in cols:
-            tree.heading(c, text=c)
-            tree.column(c, width=150, anchor="w")
-
-        for row in shown_df.itertuples(index=False):
-            tree.insert("", "end", values=list(row))
-
-    def _reload_one_comparison_view(self, title: str):
-        view = self._compare_views.get(title)
-        if not view:
-            return
-        compute_fn = view["compute_fn"]
-        tree = view["tree"]
-        label = view["label"]
-
-        try:
-            df = compute_fn()
-        except Exception as e:
-            df = pd.DataFrame([{"Status": f"Failed to compute: {type(e).__name__}: {e}"}])
-
-        self._compare_last_df[title] = df
-        self._load_df_into_tree(df, tree, label, title)
-
-    def _reload_comparison_views(self):
-        # refresh contingency values (in case new files appeared)
-        self._update_compare_contingency_values()
-
-        for title in list(self._compare_views.keys()):
-            self._reload_one_comparison_view(title)
-
-    def _export_current_comparison_view(self):
-        # export the currently selected sub-tab df (unlimited rows, but filtered)
-        tab_id = self.compare_sub.select()
-        title = self.compare_sub.tab(tab_id, "text")
-
-        df = self._compare_last_df.get(title)
-        if df is None or df.empty:
-            messagebox.showwarning("Export", "Nothing to export in this view.")
-            return
-
-        # apply same filter as table (but export full, not limited)
-        sel = (self.compare_contingency_var.get() or "(all)").strip()
-        export_df = df
-        if sel != "(all)" and "Contingency" in export_df.columns:
-            export_df = export_df[export_df["Contingency"].astype(str).map(self._norm_cont) == sel].copy()
-
-        default_name = re.sub(r"[^a-zA-Z0-9_]+", "_", title.strip()).strip("_").lower() + ".csv"
-        out_dir = self._get_output_dir()
-
-        path = filedialog.asksaveasfilename(
-            title="Export CSV",
-            defaultextension=".csv",
-            initialdir=out_dir,
-            initialfile=default_name,
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")]
+        ttk.Label(ctrl, text="Metric:").grid(row=0, column=0, sticky="w", padx=5, pady=5)
+        self.comp_metric_var = tk.StringVar(value="VQVI")
+        self.comp_metric_combo = ttk.Combobox(
+            ctrl,
+            textvariable=self.comp_metric_var,
+            values=["VQVI", "VSM", "Line Indices (FVSI, LQP, NLSI)"],
+            state="readonly",
+            width=18,
         )
-        if not path:
+        self.comp_metric_combo.grid(row=0, column=1, sticky="w", padx=5, pady=5)
+
+        ttk.Label(ctrl, text="Plot:").grid(row=0, column=2, sticky="w", padx=(15, 5), pady=5)
+        self.comp_plot_var = tk.StringVar(value="Heatmap (buses x contingencies)")
+        self.comp_plot_combo = ttk.Combobox(
+            ctrl,
+            textvariable=self.comp_plot_var,
+            values=[
+                "Heatmap (buses x contingencies)",
+                "Worst contingency per bus/line",
+                "Worst bus/line per contingency",
+            ],
+            state="readonly",
+            width=45,
+        )
+        self.comp_plot_combo.grid(row=0, column=3, sticky="w", padx=5, pady=5)
+
+        ttk.Button(ctrl, text="📊 Generate", command=self.generate_comparison_plot).grid(
+            row=1, column=0, columnspan=4, pady=8
+        )
+
+        self.compare_canvas_frame = ttk.LabelFrame(tab, text="Comparison Plot", padding=10)
+        self.compare_canvas_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        info = ttk.Label(
+            self.compare_canvas_frame,
+            text=(
+                "Pick a metric + plot type, then click Generate.\n\n"
+                "VQVI interpretation: smaller values = more critical (weaker) bus."
+            ),
+            justify=tk.CENTER,
+        )
+        info.pack(expand=True)
+        self.compare_current_plot_widget = info
+        self.compare_current_toolbar = None
+
+
+    def clear_comparison_plot_area(self):
+        if getattr(self, "compare_current_toolbar", None) is not None:
+            self.compare_current_toolbar.destroy()
+            self.compare_current_toolbar = None
+        if getattr(self, "compare_current_plot_widget", None) is not None:
+            self.compare_current_plot_widget.destroy()
+            self.compare_current_plot_widget = None
+
+
+    def _render_comparison_figure(self, fig: Figure):
+        self.clear_comparison_plot_area()
+
+        canvas = FigureCanvasTkAgg(fig, master=self.compare_canvas_frame)
+        canvas.draw()
+        w = canvas.get_tk_widget()
+        w.pack(fill=tk.BOTH, expand=True)
+
+        self.compare_current_toolbar = NavigationToolbar2Tk(canvas, self.compare_canvas_frame)
+        self.compare_current_toolbar.update()
+        self.compare_current_plot_widget = w
+
+        # --- Make the figure follow the available widget size ---
+        self._cmp_resize_job = None
+
+        def _on_resize(event):
+            if self._cmp_resize_job is not None:
+                w.after_cancel(self._cmp_resize_job)
+
+            def _do():
+                width = max(200, w.winfo_width())
+                height = max(200, w.winfo_height())
+                fig.set_size_inches(width / fig.dpi, height / fig.dpi, forward=True)
+                canvas.draw_idle()
+
+            self._cmp_resize_job = w.after(80, _do)
+
+        w.bind("<Configure>", _on_resize)
+
+
+
+    def generate_comparison_plot(self):
+        metric = (self.comp_metric_var.get() or "").strip()
+        plot_kind = (self.comp_plot_var.get() or "").strip()
+
+        if metric == "VQVI":
+            df = self._load_vqvi_for_compare()
+            if df is None or df.empty:
+                out_dir = self._get_output_dir()
+                messagebox.showwarning("Data Not Found", f"No VQVI data found in {out_dir}.")
+                return
+
+            df = self._ensure_bus_cont(df)
+            self._coerce_numeric(df, ["VQVI"])
+            df = df.dropna(subset=["Bus", "Contingency", "VQVI"])
+            if df.empty:
+                messagebox.showwarning("Empty", "VQVI data is empty after cleaning.")
+                return
+
+            piv = df.pivot_table(index="Bus", columns="Contingency", values="VQVI", aggfunc="min")
+
+            # sort buses by worst-case (min)
+            worst_bus_val = piv.min(axis=1, skipna=True)
+            piv = piv.loc[worst_bus_val.sort_values(ascending=True).index]
+
+            if plot_kind == "Heatmap (buses x contingencies)":
+                fig = self._plot_metric_heatmap(piv, title="VQVI Heatmap (Buses x Contingencies)", cbar_label="VQVI (smaller = worse)")
+            elif plot_kind == "Worst contingency per bus/line":
+                fig = self._plot_metric_worstcase_per_bus(piv, metric_name="VQVI")
+            elif plot_kind == "Worst bus/line per contingency":
+                fig = self._plot_metric_worst_bus_per_contingency(piv, metric_name="VQVI")
+            else:
+                messagebox.showwarning("Unknown plot", f"Unknown plot kind: {plot_kind}")
+                return
+
+            self._render_comparison_figure(fig)
             return
 
-        try:
-            export_df.to_csv(path, index=False)
-            self.status_var.set(f"Exported: {path}")
-        except Exception as e:
-            messagebox.showerror("Export Error", f"Failed to export:\n{type(e).__name__}: {e}")
+        if metric == "VSM":
+            df = self._load_vsm_for_compare()
+            if df is None or df.empty:
+                out_dir = self._get_output_dir()
+                messagebox.showwarning("Data Not Found", f"No VSM data found in {out_dir}.")
+                return
 
-    # ---------- Comparison computations ----------
+            df = self._ensure_bus_cont(df)
 
-    def _compute_contingency_summary_df(self) -> pd.DataFrame:
-        vsm = self._load_vsm_for_compare()
-        vqvi = self._load_vqvi_for_compare()
-        li = self._load_line_indices_for_compare()
+            vsm_col = self._pick_vsm_value_col(df)
+            if not vsm_col:
+                messagebox.showwarning("Missing column", f"Could not find a VSM column in: {df.columns.tolist()}")
+                return
 
-        conts = set()
-        if vsm is not None and "Contingency" in vsm.columns:
-            conts |= set(vsm["Contingency"].dropna().map(self._norm_cont).unique())
-        if vqvi is not None and "Contingency" in vqvi.columns:
-            conts |= set(vqvi["Contingency"].dropna().map(self._norm_cont).unique())
-        if li is not None and "Contingency" in li.columns:
-            conts |= set(li["Contingency"].dropna().map(self._norm_cont).unique())
-
-        conts = sorted([c for c in conts if c])
-
-        rows = []
-        vsm_col = None
-        if vsm is not None:
-            vsm_col = self._pick_first_existing(vsm, ["VSM_abs_P", "VSM", "VSM_abs"])
-
-        for cont in conts:
-            rec = {"Contingency": cont}
-
-            # worst VSM bus (smaller margin = worse)
-            if vsm is not None and vsm_col and {"Bus", "Contingency", vsm_col}.issubset(vsm.columns):
-                g = vsm[vsm["Contingency"].map(self._norm_cont) == cont].copy()
-                self._coerce_numeric(g, [vsm_col])
-                g = g.dropna(subset=[vsm_col])
-                if not g.empty:
-                    w = g.sort_values(vsm_col, ascending=True).iloc[0]
-                    rec["WorstBus_VSM"] = w["Bus"]
-                    rec["WorstVSM"] = float(w[vsm_col])
-
-            # worst VQVI bus (smaller ratio = worse)
-            if vqvi is not None and {"Bus", "Contingency", "VQVI"}.issubset(vqvi.columns):
-                g = vqvi[vqvi["Contingency"].map(self._norm_cont) == cont].copy()
-                self._coerce_numeric(g, ["VQVI"])
-                g = g.dropna(subset=["VQVI"])
-                if not g.empty:
-                    w = g.sort_values("VQVI", ascending=True).iloc[0]
-                    rec["WorstBus_VQVI"] = w["Bus"]
-                    rec["WorstVQVI"] = float(w["VQVI"])
-
-            # worst line by RiskScore (larger = worse)
-            if li is not None and {"line", "Contingency", "RiskScore"}.issubset(li.columns):
-                g = li[li["Contingency"].map(self._norm_cont) == cont].copy()
-                self._coerce_numeric(g, ["RiskScore"])
-                g = g.dropna(subset=["RiskScore"])
-                if not g.empty:
-                    w = g.sort_values("RiskScore", ascending=False).iloc[0]
-                    rec["WorstLine"] = w["line"]
-                    rec["WorstLineRisk"] = float(w["RiskScore"])
-
-            rows.append(rec)
-
-        if not rows:
-            return pd.DataFrame([{"Status": "No contingencies found in metric files."}])
-        return pd.DataFrame(rows)
-
-    def _compute_bus_comparison_df(self) -> pd.DataFrame:
-        vsm = self._load_vsm_for_compare()
-        vqvi = self._load_vqvi_for_compare()
-
-        if vsm is None and vqvi is None:
-            return pd.DataFrame([{"Status": "Missing VSM and VQVI files. Run analyses first."}])
-
-        if vsm is None:
-            df = vqvi.copy()
-        elif vqvi is None:
-            df = vsm.copy()
-        else:
-            df = pd.merge(vsm, vqvi, on=["Bus", "Contingency"], how="outer")
-
-        # Compute deltas vs Base Case for VSM
-        vsm_col = self._pick_first_existing(df, ["VSM_abs_P", "VSM", "VSM_abs"])
-        if vsm_col and "Bus" in df.columns and "Contingency" in df.columns:
             self._coerce_numeric(df, [vsm_col])
-            base_map = (
-                df[df["Contingency"] == "Base Case"]
-                .dropna(subset=[vsm_col])
-                .groupby("Bus")[vsm_col]
-                .first()
-                .to_dict()
+            df = df.dropna(subset=["Bus", "Contingency", vsm_col])
+            if df.empty:
+                messagebox.showwarning("Empty", "VSM data is empty after cleaning.")
+                return
+
+            piv = df.pivot_table(index="Bus", columns="Contingency", values=vsm_col, aggfunc="min")
+
+            # sort buses by worst-case (min)
+            worst_bus_val = piv.min(axis=1, skipna=True)
+            piv = piv.loc[worst_bus_val.sort_values(ascending=True).index]
+
+            if plot_kind == "Heatmap (buses x contingencies)":
+                fig = self._plot_metric_heatmap(piv, title=f"VSM Heatmap (Buses x Contingencies) [{vsm_col}]", cbar_label=f"{vsm_col} (smaller = worse)")
+            elif plot_kind == "Worst contingency per bus/line":
+                fig = self._plot_metric_worstcase_per_bus(piv, metric_name=vsm_col)
+            elif plot_kind == "Worst bus/line per contingency":
+                fig = self._plot_metric_worst_bus_per_contingency(piv, metric_name=vsm_col)
+            else:
+                messagebox.showwarning("Unknown plot", f"Unknown plot kind: {plot_kind}")
+                return
+
+            self._render_comparison_figure(fig)
+            return
+        
+        # -------- Line Indices --------
+        if metric == "Line Indices (FVSI, LQP, NLSI)":
+            df = self._load_line_indices_for_compare()
+            if df is None or df.empty:
+                messagebox.showwarning("Data Not Found", f"No line indices data found in {self._get_output_dir()}.")
+                return
+
+            df = df.copy()
+            if "line" not in df.columns:
+                messagebox.showwarning("Missing column", f"Line indices data has no 'line' column. Columns: {df.columns.tolist()}")
+                return
+
+            if "Contingency" not in df.columns:
+                df["Contingency"] = "Base Case"
+
+            df["line"] = df["line"].astype(str).str.strip()
+            df["Contingency"] = df["Contingency"].astype(str).map(self._norm_cont)
+
+            # numeric coercion (RiskScore is gone)
+            self._coerce_numeric(df, ["FVSI", "LQP", "NLSI"])
+            df = df.dropna(subset=["line", "Contingency"])
+            if df.empty:
+                messagebox.showwarning("Empty", "Line indices data is empty after cleaning.")
+                return
+
+            pivs = self._line_indices_pivots_3(df)
+            if not pivs:
+                messagebox.showwarning("Empty", "No FVSI/LQP/NLSI columns found in line indices export.")
+                return
+
+            # Map your existing plot labels to the correct “worst” logic for line indices (MAX = worst)
+            if plot_kind == "Heatmap (buses x contingencies)":
+                fig = self._plot_line_indices_triplet_heatmap(pivs)
+            elif plot_kind == "Worst contingency per bus/line":
+                fig = self._plot_line_indices_3panel_worstcase_per_line(pivs)
+            elif plot_kind == "Worst bus/line per contingency":
+                fig = self._plot_line_indices_3panel_worst_line_per_contingency(pivs)
+            else:
+                messagebox.showwarning("Unknown plot", f"Unknown plot kind: {plot_kind}")
+                return
+
+            self._render_comparison_figure(fig)
+            return
+
+
+
+        messagebox.showwarning("Not implemented", f"Metric '{metric}' is not implemented yet.")
+
+
+    def _plot_metric_worstcase_per_bus(self, piv: pd.DataFrame, metric_name: str) -> Figure:
+        worst_val = piv.min(axis=1, skipna=True)
+        worst_key = piv.idxmin(axis=1)  # contingency that caused the min
+
+        worst_val = worst_val.sort_values(ascending=True)
+        worst_key = worst_key.loc[worst_val.index]
+
+        buses = worst_val.index.astype(str).tolist()
+        y = worst_val.values
+
+        fig = Figure(figsize=(12, 6), dpi=100)
+        ax = fig.add_subplot(111)
+
+        x = list(range(len(buses)))
+        bars = ax.bar(x, y)
+
+        ax.set_xticks(x)
+        if len(buses) <= 60:
+            ax.set_xticklabels(buses, rotation=45, ha="right", fontsize=8)
+        else:
+            step_lbl = max(1, len(buses) // 60)
+            labels = [b if (i % step_lbl == 0) else "" for i, b in enumerate(buses)]
+            ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+
+        ax.set_title(f"Worst Contingency per Bus — {metric_name}", fontweight="bold")
+        ax.set_xlabel("Bus")
+        ax.set_ylabel(f"{metric_name} (smaller = worse)")
+        ax.grid(True, axis="y", alpha=0.2)
+
+        y_max = float(np.nanmax(y)) if len(y) else 1.0
+        if y_max > 0:
+            ax.set_ylim(0, y_max * 1.35)
+
+        def _short(s: str, n: int = 22) -> str:
+            s = str(s)
+            return s if len(s) <= n else (s[: n - 1] + "…")
+
+        # annotate (downsample if too many)
+        max_annot = 120
+        step_annot = 1 if len(buses) <= max_annot else max(1, len(buses) // max_annot)
+
+        for i, rect in enumerate(bars):
+            if i % step_annot != 0:
+                continue
+            v = y[i]
+            if pd.isna(v):
+                continue
+            cont = _short(str(worst_key.iloc[i]), 26)
+
+            self._annotate_bar_tip_two_lines(
+                ax,
+                rect,
+                top_text=cont,
+                bottom_text=f"{float(v):.4f}",
+                y_max=y_max,
+                fontsize=7,
             )
-            df["VSM_base"] = df["Bus"].map(base_map)
-            df["dVSM_vs_base"] = df[vsm_col] - df["VSM_base"]
 
-        # VQVI: show delta vs 1.0 (since it's a ratio)
-        if "VQVI" in df.columns:
-            self._coerce_numeric(df, ["VQVI"])
-            df["dVQVI_vs_1"] = df["VQVI"] - 1.0
+        crit_bus = worst_val.idxmin()
+        crit_val = float(worst_val.loc[crit_bus])
+        crit_cont = str(worst_key.loc[crit_bus])
+        self.status_var.set(f"Most critical bus: {crit_bus} | {metric_name}={crit_val:.4f} | at contingency: {crit_cont}")
 
-        # Q margin delta if present
-        if "Q_margin_pre" in df.columns and "Q_margin_post" in df.columns:
-            self._coerce_numeric(df, ["Q_margin_pre", "Q_margin_post"])
-            df["dQ_margin"] = df["Q_margin_post"] - df["Q_margin_pre"]
+        fig.tight_layout()
+        return fig
 
-        # Sorting (worst first)
-        sort_cols = []
-        if "VQVI" in df.columns:
-            sort_cols.append("VQVI")  # smaller worse
-        if vsm_col:
-            sort_cols.append(vsm_col)  # smaller worse
-        sort_cols += [c for c in ["Bus", "Contingency"] if c in df.columns]
-        if sort_cols:
-            df = df.sort_values(sort_cols, ascending=True)
+    def _plot_metric_worst_bus_per_contingency(self, piv: pd.DataFrame, metric_name: str) -> Figure:
+        min_vals = piv.min(axis=0, skipna=True)
+        min_bus  = piv.idxmin(axis=0)
 
-        return df
+        conts = min_vals.index.astype(str).tolist()
+        y = min_vals.values
 
-    def _compute_line_comparison_df(self) -> pd.DataFrame:
-        li = self._load_line_indices_for_compare()
-        if li is None or li.empty:
-            return pd.DataFrame([{"Status": "Missing line indices files. Run line indices + contingencies first."}])
+        fig = Figure(figsize=(12, 6), dpi=100)
+        ax = fig.add_subplot(111)
 
-        df = li.copy()
-        if "line" not in df.columns:
-            return pd.DataFrame([{"Status": "Line indices file has no recognizable line column (line/line_name/Line...)." }])
+        x = list(range(len(conts)))
+        bars = ax.bar(x, y)
 
-        # Δ vs Base Case (per line) for key columns
-        base = df[df["Contingency"] == "Base Case"].copy()
-        if not base.empty:
-            base = base.set_index("line")
+        ax.set_xticks(x)
+        ax.set_xticklabels(conts, rotation=45, ha="right", fontsize=8)
 
-            cols = [c for c in ["FVSI", "LQP", "NLSI", "RiskScore"] if c in df.columns]
-            self._coerce_numeric(df, cols)
+        ax.set_title(f"Worst Bus per Contingency — {metric_name}", fontweight="bold")
+        ax.set_xlabel("Contingency")
+        ax.set_ylabel(f"{metric_name} (smaller = worse)")
+        ax.grid(True, axis="y", alpha=0.2)
 
-            for c in cols:
-                m = base[c].to_dict()
-                df[f"{c}_base"] = df["line"].map(m)
-                df[f"d{c}_vs_base"] = df[c] - df[f"{c}_base"]
+        y_max = float(np.nanmax(y)) if len(y) else 1.0
+        if y_max > 0:
+            ax.set_ylim(0, y_max * 1.35)
 
-        # Sort worst first by RiskScore within each contingency if present
-        if "RiskScore" in df.columns:
-            self._coerce_numeric(df, ["RiskScore"])
-            df = df.sort_values(["Contingency", "RiskScore"], ascending=[True, False])
+        def _short(s: str, n: int = 18) -> str:
+            s = str(s)
+            return s if len(s) <= n else (s[: n - 1] + "…")
 
-        return df
+        max_annot = 80
+        step_annot = 1 if len(conts) <= max_annot else max(1, len(conts) // max_annot)
+
+        for i, rect in enumerate(bars):
+            if i % step_annot != 0:
+                continue
+            v = y[i]
+            if pd.isna(v):
+                continue
+
+            bus = _short(str(min_bus.iloc[i]), 20)
+
+            self._annotate_bar_tip_two_lines(
+                ax,
+                rect,
+                top_text=bus,
+                bottom_text=f"{float(v):.4f}",
+                y_max=y_max,
+                fontsize=8,
+            )
+
+        worst_c = min_vals.idxmin()
+        worst_v = float(min_vals.loc[worst_c])
+        worst_b = str(min_bus.loc[worst_c])
+        self.status_var.set(f"Worst contingency overall: {worst_c} | Bus={worst_b} | {metric_name}={worst_v:.4f}")
+
+        fig.tight_layout()
+        return fig
+
+
+    def _plot_metric_heatmap(self, piv: pd.DataFrame, title: str, cbar_label: str) -> Figure:
+        buses = piv.index.astype(str).tolist()
+        conts = piv.columns.astype(str).tolist()
+        mat = piv.values
+
+        fig = Figure(figsize=(12, 7), dpi=100)
+        ax = fig.add_subplot(111)
+
+        # make colormap explicit (avoids version-dependent defaults)
+        im = ax.imshow(mat, aspect="auto", interpolation="nearest", cmap="viridis")
+        cb = fig.colorbar(im, ax=ax, shrink=0.9, pad=0.02)
+        cb.set_label(cbar_label)
+
+        ax.set_title(title, fontweight="bold")
+        ax.set_xlabel("Contingency")
+        ax.set_ylabel("Bus")
+
+        ax.set_xticks(list(range(len(conts))))
+        ax.set_xticklabels(conts, rotation=45, ha="right", fontsize=8)
+
+        ax.set_yticks(list(range(len(buses))))
+        if len(buses) <= 60:
+            ax.set_yticklabels(buses, fontsize=8)
+        else:
+            step = max(1, len(buses) // 60)
+            labels = [b if (i % step == 0) else "" for i, b in enumerate(buses)]
+            ax.set_yticklabels(labels, fontsize=8)
+
+        fig.tight_layout()
+        return fig
+
+
+    def _plot_vqvi_heatmap(self, piv: pd.DataFrame) -> Figure:
+        # piv index=buses, columns=contingencies, values=VQVI
+        buses = piv.index.astype(str).tolist()
+        conts = piv.columns.astype(str).tolist()
+        mat = piv.values
+
+        fig = Figure(figsize=(12, 7), dpi=100)
+        ax = fig.add_subplot(111)
+
+        im = ax.imshow(mat, aspect="auto", interpolation="nearest")
+        cb = fig.colorbar(im, ax=ax, shrink=0.9, pad=0.02)
+        cb.set_label("VQVI (smaller = worse)")
+
+        ax.set_title("VQVI Heatmap (Buses x Contingencies)", fontweight="bold")
+        ax.set_xlabel("Contingency")
+        ax.set_ylabel("Bus")
+
+        # X ticks: contingencies
+        ax.set_xticks(list(range(len(conts))))
+        ax.set_xticklabels(conts, rotation=45, ha="right", fontsize=8)
+
+        # Y ticks: buses (skip labels if too many)
+        ax.set_yticks(list(range(len(buses))))
+        if len(buses) <= 60:
+            ax.set_yticklabels(buses, fontsize=8)
+        else:
+            step = max(1, len(buses) // 60)
+            labels = [b if (i % step == 0) else "" for i, b in enumerate(buses)]
+            ax.set_yticklabels(labels, fontsize=8)
+
+        fig.tight_layout()
+        return fig
+
+
+    def _plot_vqvi_worstcase_per_bus(self, piv: pd.DataFrame) -> Figure:
+        # Worst-case for each bus = min across contingencies
+        worst_val = piv.min(axis=1, skipna=True)
+        worst_cont = piv.idxmin(axis=1)
+
+        # align both in the same order
+        worst_val = worst_val.sort_values(ascending=True)
+        worst_cont = worst_cont.loc[worst_val.index]
+
+        buses = worst_val.index.astype(str).tolist()
+        y = worst_val.values
+
+        fig = Figure(figsize=(12, 6), dpi=100)
+        ax = fig.add_subplot(111)
+
+        x = list(range(len(buses)))
+        bars = ax.bar(x, y)
+
+        # X tick labels (keep your old skipping logic)
+        ax.set_xticks(x)
+        if len(buses) <= 60:
+            ax.set_xticklabels(buses, rotation=45, ha="right", fontsize=8)
+        else:
+            step_lbl = max(1, len(buses) // 60)
+            labels = [b if (i % step_lbl == 0) else "" for i, b in enumerate(buses)]
+            ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+
+        ax.set_title("Worst Contingency per Bus — VQVI", fontweight="bold")
+        ax.set_xlabel("Bus")
+        ax.set_ylabel("VQVI (smaller = worse)")
+        ax.grid(True, axis="y", alpha=0.2)
+
+        # Headroom so above-tip labels don't clip
+        y_max = float(np.nanmax(y)) if len(y) else 1.0
+        if y_max > 0:
+            ax.set_ylim(0, y_max * 1.35)
+
+        def _short(s: str, n: int = 22) -> str:
+            s = str(s)
+            return s if len(s) <= n else (s[: n - 1] + "…")
+
+        # Annotation density control (still plots ALL bars)
+        max_annot = 120
+        step_annot = 1 if len(buses) <= max_annot else max(1, len(buses) // max_annot)
+        rot = 0 if len(buses) <= 25 else 90
+
+        # Spacing
+        pad_out = 0.012 * y_max if y_max > 0 else 0.02   # above-tip offset
+        pad_in  = 0.020 * y_max if y_max > 0 else 0.03   # inside offset from top
+        min_inside = 2.5 * pad_in                         # minimum bar height to place value inside
+
+        for i, rect in enumerate(bars):
+            if i % step_annot != 0:
+                continue
+
+            v = y[i]
+            if pd.isna(v):
+                continue
+
+            cont = _short(str(worst_cont.iloc[i]), 26)
+            cx = rect.get_x() + rect.get_width() / 2
+
+            if float(v) >= min_inside:
+                # 1) contingency ABOVE the tip (outside)
+                ax.text(
+                    cx,
+                    float(v) + pad_out,
+                    cont,
+                    ha="center",
+                    va="bottom",
+                    fontsize=7,
+                    rotation=rot,
+                )
+                # 2) value just BELOW the tip (inside bar, near the top)
+                ax.text(
+                    cx,
+                    float(v) - pad_in,
+                    f"{float(v):.4f}",
+                    ha="center",
+                    va="top",
+                    fontsize=7,
+                    rotation=rot,
+                )
+            else:
+                # Bar too small → keep BOTH above
+                ax.text(
+                    cx,
+                    float(v) + pad_out,
+                    f"{cont}\n{float(v):.4f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7,
+                    rotation=rot,
+                )
+
+        # Status bar: most critical bus
+        crit_bus = worst_val.idxmin()
+        crit_val = float(worst_val.loc[crit_bus])
+        crit_c = str(worst_cont.loc[crit_bus])
+
+        if step_annot > 1:
+            self.status_var.set(
+                f"Most critical bus: {crit_bus} | VQVI={crit_val:.4f} | at contingency: {crit_c} "
+                f"| annotations downsampled (every {step_annot} bars)"
+            )
+        else:
+            self.status_var.set(f"Most critical bus: {crit_bus} | VQVI={crit_val:.4f} | at contingency: {crit_c}")
+
+        fig.tight_layout()
+        return fig
+
+
+
+
+    def _plot_vqvi_worst_bus_per_contingency(self, piv: pd.DataFrame) -> Figure:
+        # For each contingency: find min VQVI and which bus causes it
+        min_vals = piv.min(axis=0, skipna=True)
+        min_bus = piv.idxmin(axis=0)
+
+        conts = min_vals.index.astype(str).tolist()
+        y = min_vals.values
+
+        fig = Figure(figsize=(12, 6), dpi=100)
+        ax = fig.add_subplot(111)
+
+        x = list(range(len(conts)))
+        bars = ax.bar(x, y)
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(conts, rotation=45, ha="right", fontsize=8)
+
+        ax.set_title("Worst Bus per Contingency (min VQVI)", fontweight="bold")
+        ax.set_xlabel("Contingency")
+        ax.set_ylabel("VQVI (smaller = worse)")
+        ax.grid(True, axis="y", alpha=0.2)
+
+        # Headroom for above-tip labels
+        y_max = float(np.nanmax(y)) if len(y) else 1.0
+        if y_max > 0:
+            ax.set_ylim(0, y_max * 1.30)
+
+        def _short(s: str, n: int = 18) -> str:
+            s = str(s)
+            return s if len(s) <= n else (s[: n - 1] + "…")
+
+        max_annot = 80
+        step_annot = 1 if len(conts) <= max_annot else max(1, len(conts) // max_annot)
+
+        pad_out = 0.012 * y_max if y_max > 0 else 0.02
+        pad_in  = 0.020 * y_max if y_max > 0 else 0.03
+        min_inside = 2.5 * pad_in
+
+        for i, rect in enumerate(bars):
+            if i % step_annot != 0:
+                continue
+
+            v = y[i]
+            if pd.isna(v):
+                continue
+
+            bus = _short(str(min_bus.iloc[i]), 22)
+            cx = rect.get_x() + rect.get_width() / 2
+
+            if float(v) >= min_inside:
+                # 1) bus name ABOVE the tip (outside)
+                ax.text(
+                    cx,
+                    float(v) + pad_out,
+                    bus,
+                    ha="center",
+                    va="bottom",
+                    fontsize=8,
+                )
+                # 2) value just BELOW the tip (inside bar)
+                ax.text(
+                    cx,
+                    float(v) - pad_in,
+                    f"{float(v):.4f}",
+                    ha="center",
+                    va="top",
+                    fontsize=8,
+                )
+            else:
+                # Bar too small → BOTH above
+                ax.text(
+                    cx,
+                    float(v) + pad_out,
+                    f"{bus}\n{float(v):.4f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8,
+                )
+
+        # status: worst contingency overall
+        worst_c = min_vals.idxmin()
+        worst_v = float(min_vals.loc[worst_c])
+        worst_b = str(min_bus.loc[worst_c])
+
+        if step_annot > 1:
+            self.status_var.set(
+                f"Worst contingency overall: {worst_c} | Bus={worst_b} | VQVI={worst_v:.4f} "
+                f"| annotations downsampled (every {step_annot} bars)"
+            )
+        else:
+            self.status_var.set(f"Worst contingency overall: {worst_c} | Bus={worst_b} | VQVI={worst_v:.4f}")
+
+        fig.tight_layout()
+        return fig
+
 
 
     # -------------------- Config I/O --------------------
