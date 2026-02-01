@@ -102,6 +102,10 @@ class VSAnalysisGUI:
         rest = sorted(rest, key=self._nat_key)
         return (["Base Case"] if "Base Case" in conts else []) + rest
 
+    def _pv_end_state_available(self) -> bool:
+        p = Path(self._get_output_dir()) / "line_indices_pv_end_state.csv"
+        return p.exists() and p.stat().st_size > 5
+
     # --- CREATE METRICS TAB ---
     
     def create_metrics_tab(self):
@@ -834,8 +838,7 @@ class VSAnalysisGUI:
         info = ttk.Label(
             self.compare_holder,
             text=(
-                "Pick a metric + plot type, then click Generate.\n\n"
-                "VQVI interpretation: smaller values = more critical (weaker) bus."
+                "Pick a metric + plot type, then click Generate.\n\n",
             ),
             justify=tk.CENTER,
         )
@@ -1545,11 +1548,7 @@ class VSAnalysisGUI:
 
         info_label = ttk.Label(
             self.plot_holder,
-            text="📈 Select plot type and click 'Generate Plot' to visualize results\n\n"
-                "Available plots:\n"
-                "• PV Curves: Voltage vs Loading Factor\n"
-                "• QV Curves: Voltage vs Reactive Power\n"
-                "• Line Indices: Stability indices comparison",
+            text="📈 Select plot type and click 'Generate Plot' to visualize results\n\n",
             justify=tk.CENTER
         )
         info_label.grid(row=0, column=0, sticky="nsew")
@@ -1817,13 +1816,24 @@ class VSAnalysisGUI:
             self.qv_scenarios = ["(all)"]
             self.qv_contingencies = ["(all)", "Base Case"]
 
-        # Line indices contingencies (use your existing combiner)
-        li = self._load_line_indices_for_compare()
+        # Line indices contingencies (PLOT TAB ONLY: include PV End State if file exists)
+        li = self._load_line_indices_for_compare()  # keep compare logic untouched
+        conts: list[str] = []
+
         if li is not None and "Contingency" in li.columns:
-            conts = sorted([c for c in li["Contingency"].dropna().astype(str).unique() if c.strip()])
-            self.line_contingencies = ["(all)"] + conts if conts else ["(all)", "Base Case"]
-        else:
-            self.line_contingencies = ["(all)", "Base Case"]
+            conts = [c for c in li["Contingency"].dropna().astype(str).unique().tolist() if str(c).strip()]
+
+        # Inject PV End State ONLY for Plot tab dropdowns
+        if self._pv_end_state_available() and "PV End State" not in conts:
+            conts.append("PV End State")
+
+        # Ensure Base Case is present if any line data exists
+        if conts and "Base Case" not in conts:
+            conts.append("Base Case")
+
+        conts = self._sort_conts(conts) if conts else ["Base Case"]
+        self.line_contingencies = ["(all)"] + conts
+
 
 
     def _refresh_contingency_dropdown(self) -> None:
