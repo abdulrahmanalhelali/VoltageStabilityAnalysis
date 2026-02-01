@@ -79,7 +79,29 @@ class VSAnalysisGUI:
         status_bar = ttk.Label(root, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
-    
+    _NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+    def _nat_key(self, s: object):
+        """Natural sort key: 'Bus 2' < 'Bus 10'."""
+        parts = self._NAT_SPLIT_RE.split(str(s))
+        out = []
+        for p in parts:
+            if p.isdigit():
+                out.append(int(p))
+            else:
+                out.append(p.casefold())
+        return out
+
+    def _sort_labels_natural(self, labels: list[str]) -> list[str]:
+        return sorted([str(x) for x in labels], key=self._nat_key)
+
+    def _sort_conts(self, conts: list[str]) -> list[str]:
+        """Keep Base Case first, natural-sort the rest."""
+        conts = [str(c) for c in conts if str(c).strip()]
+        rest = [c for c in conts if c != "Base Case"]
+        rest = sorted(rest, key=self._nat_key)
+        return (["Base Case"] if "Base Case" in conts else []) + rest
+
     # --- CREATE METRICS TAB ---
     
     def create_metrics_tab(self):
@@ -423,9 +445,16 @@ class VSAnalysisGUI:
 
         pivs = {k: pivs[k].copy() for k in keys}
 
-        # --- Build a consistent line/contingency order (worst-first) ---
-        line_order = self._common_line_order(pivs)
-        cont_order = self._common_cont_order(pivs)
+        # Natural order for lines (index)
+        line_order = self._sort_labels_natural(
+            list({str(x).strip() for p in pivs.values() for x in p.index})
+        )
+
+        # Base Case first + natural order for contingencies (columns)
+        cont_order = self._sort_conts(
+            list({self._norm_cont(str(c)) for p in pivs.values() for c in p.columns})
+        )
+
 
         # Fallbacks if helpers return nothing (or all NaNs)
         if not line_order:
@@ -565,7 +594,10 @@ class VSAnalysisGUI:
         if not keys:
             raise ValueError("No FVSI/LQP/NLSI data to plot.")
 
-        line_order = self._common_line_order(pivs)
+        line_order = self._sort_labels_natural(
+            list({str(x).strip() for p in pivs.values() for x in p.index})
+        )
+
         fig = Figure(figsize=(18, 7), dpi=100)
 
         for i, k in enumerate(keys, 1):
@@ -628,7 +660,10 @@ class VSAnalysisGUI:
         if not keys:
             raise ValueError("No FVSI/LQP/NLSI data to plot.")
 
-        cont_order = self._common_cont_order(pivs)
+        cont_order = self._sort_conts(
+            list({self._norm_cont(str(c)) for p in pivs.values() for c in p.columns})
+        )
+
         fig = Figure(figsize=(18, 7), dpi=100)
 
         for i, k in enumerate(keys, 1):
@@ -879,43 +914,6 @@ class VSAnalysisGUI:
 
 
 
-    def _render_comparison_figure(self, fig: Figure):
-        self.clear_comparison_plot_area()
-
-        self._render_plot_figure(fig)
-
-        # --- Make the figure follow the available widget size ---
-        self._cmp_resize_job = None
-
-        def _on_resize(event):
-            if self._cmp_resize_job is not None:
-                w.after_cancel(self._cmp_resize_job)
-
-            def _do():
-                width = max(200, w.winfo_width())
-                height = max(200, w.winfo_height())
-
-                fig.set_size_inches(width / fig.dpi, height / fig.dpi, forward=True)
-
-                # KEY: recompute margins after resizing
-                try:
-                    # If constrained_layout is enabled, let it do its job
-                    if hasattr(fig, "get_constrained_layout") and fig.get_constrained_layout():
-                        pass
-                    else:
-                        fig.tight_layout()
-                except Exception:
-                    pass
-
-                canvas.draw_idle()
-
-
-            self._cmp_resize_job = w.after(80, _do)
-
-        w.bind("<Configure>", _on_resize)
-
-
-
     def generate_comparison_plot(self):
         metric = (self.comp_metric_var.get() or "").strip()
         plot_kind = (self.comp_plot_var.get() or "").strip()
@@ -935,6 +933,11 @@ class VSAnalysisGUI:
                 return
 
             piv = df.pivot_table(index="Bus", columns="Contingency", values="VQVI", aggfunc="min")
+            # Natural sort buses and contingencies (Base Case first)
+            piv = piv.reindex(
+                index=self._sort_labels_natural(piv.index.astype(str).tolist()),
+                columns=self._sort_conts(piv.columns.astype(str).tolist()),
+            )
 
             # sort buses by worst-case (min)
             worst_bus_val = piv.min(axis=1, skipna=True)
@@ -1045,8 +1048,11 @@ class VSAnalysisGUI:
         worst_val = piv.min(axis=1, skipna=True)
         worst_key = piv.idxmin(axis=1)  # contingency that caused the min
 
-        worst_val = worst_val.sort_values(ascending=True)
-        worst_key = worst_key.loc[worst_val.index]
+        # keep values, but order bars by bus label (natural)
+        order = self._sort_labels_natural(worst_val.index.astype(str).tolist())
+        worst_val = worst_val.reindex(order)
+        worst_key = worst_key.reindex(order)
+
 
         buses = worst_val.index.astype(str).tolist()
         y = worst_val.values
@@ -1110,6 +1116,9 @@ class VSAnalysisGUI:
     def _plot_metric_worst_bus_per_contingency(self, piv: pd.DataFrame, metric_name: str) -> Figure:
         min_vals = piv.min(axis=0, skipna=True)
         min_bus  = piv.idxmin(axis=0)
+        order = self._sort_conts(min_vals.index.astype(str).tolist())
+        min_vals = min_vals.reindex(order)
+        min_bus  = min_bus.reindex(order)
 
         conts = min_vals.index.astype(str).tolist()
         y = min_vals.values
@@ -1783,8 +1792,9 @@ class VSAnalysisGUI:
         # PV
         pv = self._load_pv_points_combined()
         if pv is not None and not pv.empty:
-            buses = sorted([b for b in pv["Bus"].dropna().astype(str).unique() if b.strip()])
-            conts = sorted([c for c in pv["Contingency"].dropna().astype(str).unique() if c.strip()])
+            buses = self._sort_labels_natural([b for b in pv["Bus"].dropna().astype(str).unique() if b.strip()])
+            conts = self._sort_conts([c for c in pv["Contingency"].dropna().astype(str).unique() if c.strip()])
+
             # Always include Base Case if present in base file
             if "Base Case" not in conts:
                 conts = ["Base Case"] + conts
@@ -1866,7 +1876,7 @@ class VSAnalysisGUI:
                 g = pv
                 if sel_cont != "(all)" and "Contingency" in g.columns:
                     g = g[g["Contingency"].astype(str) == self._norm_cont(sel_cont)]
-                buses = sorted([b for b in g["Bus"].dropna().astype(str).unique() if b.strip()])
+                buses = self._sort_labels_natural([b for b in g["Bus"].dropna().astype(str).unique() if b.strip()])
                 vals = ["(all)"] + buses if buses else ["(all)"]
 
             self.scenario_combo.config(state="readonly")
@@ -2185,6 +2195,7 @@ class VSAnalysisGUI:
             [str(i) for i in range(len(df))]
         )
         short_labels = [short_pair(x) for x in raw_names]
+        
 
         # ---- Disambiguate duplicates ----
         from collections import Counter, defaultdict
@@ -2205,6 +2216,10 @@ class VSAnalysisGUI:
                 k = seen[sh]
                 suffix = chr(ord("a") + k - 1) if 1 <= k <= 26 else str(k)
                 labels.append(f"{sh}{suffix}")
+                
+        order = sorted(range(len(labels)), key=lambda i: self._nat_key(labels[i]))
+        df = df.iloc[order].reset_index(drop=True)
+        labels = [labels[i] for i in order]
 
         # ---- Plotting ----
         fig = Figure(figsize=(18, 7), dpi=100, constrained_layout=True)
