@@ -46,6 +46,11 @@ class VSAnalysisGUI:
         self.current_plot_widget = None
         self.compare_current_toolbar = None
         self.compare_current_plot_widget = None
+        self.plot_holder = None
+        self.compare_holder = None
+        self._plot_canvas = None
+        self._compare_canvas = None
+
 
         self.study_case_names = []
 
@@ -458,9 +463,9 @@ class VSAnalysisGUI:
         # --- Create figure + gridspec (with fallback) ---
         n_panels = len(keys)
         try:
-            fig = Figure(figsize=(14, 7), dpi=100, constrained_layout=True)
+            fig = Figure(figsize=(18, 7), dpi=100, constrained_layout=True)
         except TypeError:
-            fig = Figure(figsize=(14, 7), dpi=100)
+            fig = Figure(figsize=(18, 7), dpi=100)
             try:
                 fig.set_constrained_layout(True)
             except Exception:
@@ -785,20 +790,27 @@ class VSAnalysisGUI:
         self.compare_canvas_frame = ttk.LabelFrame(tab, text="Comparison Plot", padding=10)
         self.compare_canvas_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
 
+        # Dedicated holder: row0=canvas, row1=toolbar
+        self.compare_holder = ttk.Frame(self.compare_canvas_frame)
+        self.compare_holder.pack(fill=tk.BOTH, expand=True)
+        self.compare_holder.rowconfigure(0, weight=1)
+        self.compare_holder.columnconfigure(0, weight=1)
+
         info = ttk.Label(
-            self.compare_canvas_frame,
+            self.compare_holder,
             text=(
                 "Pick a metric + plot type, then click Generate.\n\n"
                 "VQVI interpretation: smaller values = more critical (weaker) bus."
             ),
             justify=tk.CENTER,
         )
-        info.pack(expand=True)
+        info.grid(row=0, column=0, sticky="nsew")
         self.compare_current_plot_widget = info
         self.compare_current_toolbar = None
 
 
     def clear_comparison_plot_area(self):
+        self._plot_canvas = None
         if getattr(self, "compare_current_toolbar", None) is not None:
             self.compare_current_toolbar.destroy()
             self.compare_current_toolbar = None
@@ -806,18 +818,71 @@ class VSAnalysisGUI:
             self.compare_current_plot_widget.destroy()
             self.compare_current_plot_widget = None
 
+    def _render_plot_figure(self, fig: Figure):
+        self.clear_plot_area()
+
+        # Ensure holder exists
+        if not getattr(self, "plot_holder", None):
+            self.plot_holder = ttk.Frame(self.plot_canvas_frame)
+            self.plot_holder.pack(fill=tk.BOTH, expand=True)
+            self.plot_holder.rowconfigure(0, weight=1)
+            self.plot_holder.rowconfigure(1, weight=0)
+            self.plot_holder.columnconfigure(0, weight=1)
+
+        canvas = FigureCanvasTkAgg(fig, master=self.plot_holder)
+        self._plot_canvas = canvas
+
+        w = canvas.get_tk_widget()
+        w.grid(row=0, column=0, sticky="nsew")
+
+        # IMPORTANT: pack_toolbar=False so it doesn't auto-pack somewhere else
+        try:
+            tb = NavigationToolbar2Tk(canvas, self.plot_holder, pack_toolbar=False)
+        except TypeError:
+            # fallback for older Matplotlib
+            tb = NavigationToolbar2Tk(canvas, self.plot_holder)
+
+        tb.update()
+        tb.grid(row=1, column=0, sticky="ew")
+
+        canvas.draw()
+
+        self.current_toolbar = tb
+        self.current_plot_widget = w
+
+        # --- Resize handling (so the plot uses the full available space) ---
+        self._plot_resize_job = None
+
+        def _on_resize(event):
+            if self._plot_resize_job is not None:
+                w.after_cancel(self._plot_resize_job)
+
+            def _do():
+                width = max(200, w.winfo_width())
+                height = max(200, w.winfo_height())
+
+                fig.set_size_inches(width / fig.dpi, height / fig.dpi, forward=True)
+
+                try:
+                    if hasattr(fig, "get_constrained_layout") and fig.get_constrained_layout():
+                        pass
+                    else:
+                        fig.tight_layout()
+                except Exception:
+                    pass
+
+                canvas.draw_idle()
+
+            self._plot_resize_job = w.after(80, _do)
+
+        w.bind("<Configure>", _on_resize)
+
+
 
     def _render_comparison_figure(self, fig: Figure):
         self.clear_comparison_plot_area()
 
-        canvas = FigureCanvasTkAgg(fig, master=self.compare_canvas_frame)
-        canvas.draw()
-        w = canvas.get_tk_widget()
-        w.pack(fill=tk.BOTH, expand=True)
-
-        self.compare_current_toolbar = NavigationToolbar2Tk(canvas, self.compare_canvas_frame)
-        self.compare_current_toolbar.update()
-        self.compare_current_plot_widget = w
+        self._render_plot_figure(fig)
 
         # --- Make the figure follow the available widget size ---
         self._cmp_resize_job = None
@@ -829,8 +894,21 @@ class VSAnalysisGUI:
             def _do():
                 width = max(200, w.winfo_width())
                 height = max(200, w.winfo_height())
+
                 fig.set_size_inches(width / fig.dpi, height / fig.dpi, forward=True)
+
+                # KEY: recompute margins after resizing
+                try:
+                    # If constrained_layout is enabled, let it do its job
+                    if hasattr(fig, "get_constrained_layout") and fig.get_constrained_layout():
+                        pass
+                    else:
+                        fig.tight_layout()
+                except Exception:
+                    pass
+
                 canvas.draw_idle()
+
 
             self._cmp_resize_job = w.after(80, _do)
 
@@ -973,7 +1051,7 @@ class VSAnalysisGUI:
         buses = worst_val.index.astype(str).tolist()
         y = worst_val.values
 
-        fig = Figure(figsize=(12, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         x = list(range(len(buses)))
@@ -1036,7 +1114,7 @@ class VSAnalysisGUI:
         conts = min_vals.index.astype(str).tolist()
         y = min_vals.values
 
-        fig = Figure(figsize=(12, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         x = list(range(len(conts)))
@@ -1093,7 +1171,7 @@ class VSAnalysisGUI:
         conts = piv.columns.astype(str).tolist()
         mat = piv.values
 
-        fig = Figure(figsize=(12, 7), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         # make colormap explicit (avoids version-dependent defaults)
@@ -1126,7 +1204,7 @@ class VSAnalysisGUI:
         conts = piv.columns.astype(str).tolist()
         mat = piv.values
 
-        fig = Figure(figsize=(12, 7), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         im = ax.imshow(mat, aspect="auto", interpolation="nearest")
@@ -1166,7 +1244,7 @@ class VSAnalysisGUI:
         buses = worst_val.index.astype(str).tolist()
         y = worst_val.values
 
-        fig = Figure(figsize=(12, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         x = list(range(len(buses)))
@@ -1276,7 +1354,7 @@ class VSAnalysisGUI:
         conts = min_vals.index.astype(str).tolist()
         y = min_vals.values
 
-        fig = Figure(figsize=(12, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         x = list(range(len(conts)))
@@ -1449,17 +1527,25 @@ class VSAnalysisGUI:
         self.plot_canvas_frame = ttk.LabelFrame(tab, text="Plot Display", padding=10)
         self.plot_canvas_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
+        # Dedicated holder: row0=canvas, row1=toolbar
+        self.plot_holder = ttk.Frame(self.plot_canvas_frame)
+        self.plot_holder.pack(fill=tk.BOTH, expand=True)
+        self.plot_holder.rowconfigure(0, weight=1)
+        self.plot_holder.columnconfigure(0, weight=1)
+        self.plot_holder.rowconfigure(1, weight=0)  # toolbar row
+
         info_label = ttk.Label(
-            self.plot_canvas_frame,
+            self.plot_holder,
             text="📈 Select plot type and click 'Generate Plot' to visualize results\n\n"
-                 "Available plots:\n"
-                 "• PV Curves: Voltage vs Loading Factor\n"
-                 "• QV Curves: Voltage vs Reactive Power\n"
-                 "• Line Indices: Stability indices comparison",
+                "Available plots:\n"
+                "• PV Curves: Voltage vs Loading Factor\n"
+                "• QV Curves: Voltage vs Reactive Power\n"
+                "• Line Indices: Stability indices comparison",
             justify=tk.CENTER
         )
-        info_label.pack(expand=True)
+        info_label.grid(row=0, column=0, sticky="nsew")
         self.current_plot_widget = info_label
+
 
         
         
@@ -1512,12 +1598,83 @@ class VSAnalysisGUI:
         return pd.to_numeric(x, errors="coerce")
 
     def clear_plot_area(self):
-        if self.current_toolbar:
-            self.current_toolbar.destroy()
+        self._plot_canvas = None
+
+        # Destroy toolbar and canvas widget if tracked
+        if getattr(self, "current_toolbar", None) is not None:
+            try:
+                self.current_toolbar.destroy()
+            except Exception:
+                pass
             self.current_toolbar = None
-        if self.current_plot_widget:
-            self.current_plot_widget.destroy()
+
+        if getattr(self, "current_plot_widget", None) is not None:
+            try:
+                self.current_plot_widget.destroy()
+            except Exception:
+                pass
             self.current_plot_widget = None
+
+        # Safety: wipe anything left inside plot_holder (prevents empty-space artifacts)
+        if getattr(self, "plot_holder", None) is not None:
+            for child in self.plot_holder.winfo_children():
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+
+            
+    def _render_comparison_figure(self, fig: Figure):
+        self.clear_comparison_plot_area()
+
+        if not getattr(self, "compare_holder", None):
+            self.compare_holder = ttk.Frame(self.compare_canvas_frame)
+            self.compare_holder.pack(fill=tk.BOTH, expand=True)
+            self.compare_holder.rowconfigure(0, weight=1)
+            self.compare_holder.columnconfigure(0, weight=1)
+
+        canvas = FigureCanvasTkAgg(fig, master=self.compare_holder)
+        self._compare_canvas = canvas
+
+        w = canvas.get_tk_widget()
+        w.grid(row=0, column=0, sticky="nsew")
+
+        # IMPORTANT: pack_toolbar=False so it doesn't auto-pack
+        self.compare_current_toolbar = NavigationToolbar2Tk(canvas, self.compare_holder, pack_toolbar=False)
+        self.compare_current_toolbar.update()
+        self.compare_current_toolbar.grid(row=1, column=0, sticky="ew")
+
+        canvas.draw()
+        self.compare_current_plot_widget = w
+
+        # --- Make the figure follow the available widget size ---
+        self._cmp_resize_job = None
+
+        def _on_resize(event):
+            if self._cmp_resize_job is not None:
+                w.after_cancel(self._cmp_resize_job)
+
+            def _do():
+                width = max(200, w.winfo_width())
+                height = max(200, w.winfo_height())
+
+                fig.set_size_inches(width / fig.dpi, height / fig.dpi, forward=True)
+
+                try:
+                    if hasattr(fig, "get_constrained_layout") and fig.get_constrained_layout():
+                        pass
+                    else:
+                        fig.tight_layout()
+                except Exception:
+                    pass
+
+                canvas.draw_idle()
+
+            self._cmp_resize_job = w.after(80, _do)
+
+        w.bind("<Configure>", _on_resize)
+
+
             
     def _read_csv_cached(self, filename: str) -> pd.DataFrame | None:
         """Read CSV with a simple mtime cache (avoids re-reading big files on every dropdown change)."""
@@ -1781,7 +1938,7 @@ class VSAnalysisGUI:
             raise ValueError(f"No PV rows match Bus='{sel_bus}' and Contingency='{sel_cont}'.")
 
         self.clear_plot_area()
-        fig = Figure(figsize=(10, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         # X axis selection
@@ -1843,13 +2000,8 @@ class VSAnalysisGUI:
         ax.ticklabel_format(style="plain", axis="both")
         fig.tight_layout()
 
-        canvas = FigureCanvasTkAgg(fig, master=self.plot_canvas_frame)
-        canvas.draw()
-        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self._render_plot_figure(fig)
 
-        self.current_toolbar = NavigationToolbar2Tk(canvas, self.plot_canvas_frame)
-        self.current_toolbar.update()
-        self.current_plot_widget = canvas.get_tk_widget()
 
         self.status_var.set(f"PV plotted | Bus={sel_bus} | Cont={sel_cont} | points={len(df)}")
 
@@ -1888,7 +2040,7 @@ class VSAnalysisGUI:
             raise ValueError(f"No QV rows match Bus='{sel_bus}' and Contingency='{sel_cont}'.")
 
         self.clear_plot_area()
-        fig = Figure(figsize=(10, 6), dpi=100)
+        fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
         voltage_col = "Voltage_pu" if "Voltage_pu" in df.columns else next((c for c in df.columns if "volt" in c.lower()), None)
@@ -1931,13 +2083,7 @@ class VSAnalysisGUI:
         ax.ticklabel_format(style="plain", axis="both")
         fig.tight_layout()
 
-        canvas = FigureCanvasTkAgg(fig, master=self.plot_canvas_frame)
-        canvas.draw()
-        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-
-        self.current_toolbar = NavigationToolbar2Tk(canvas, self.plot_canvas_frame)
-        self.current_toolbar.update()
-        self.current_plot_widget = canvas.get_tk_widget()
+        self._render_plot_figure(fig)
 
         self.status_var.set(f"QV plotted | Bus={sel_bus} | Cont={sel_cont} | points={len(df)}")
 
@@ -2061,7 +2207,7 @@ class VSAnalysisGUI:
                 labels.append(f"{sh}{suffix}")
 
         # ---- Plotting ----
-        fig = Figure(figsize=(16, 6), dpi=100, constrained_layout=True)
+        fig = Figure(figsize=(18, 7), dpi=100, constrained_layout=True)
         x = list(range(len(df)))
         n_cols = len(index_cols)
 
@@ -2109,13 +2255,8 @@ class VSAnalysisGUI:
                         fontsize=7,
                     )
 
-        canvas = FigureCanvasTkAgg(fig, master=self.plot_canvas_frame)
-        canvas.draw()
-        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self._render_plot_figure(fig)
 
-        self.current_toolbar = NavigationToolbar2Tk(canvas, self.plot_canvas_frame)
-        self.current_toolbar.update()
-        self.current_plot_widget = canvas.get_tk_widget()
 
         self.status_var.set(
             f"Line indices plotted | Cont={sel_cont_norm} | rows={len(df)} | src={', '.join(sources)}"
