@@ -650,11 +650,13 @@ def main():
         conts = build_contingencies(
             app,
             include_lines=True,
-            include_trafos=True,
+            include_trafos=False,
             include_gens=True,
             include_shunts=False
         )
         log(app, f"[VQVI] Built {len(conts)} contingencies (lines+trafos)")
+        
+        # ---------------------------------------- ALL contingencies ----------------------------------------
         
         # -------------------- VSM for ALL contingencies --------------------
         try:

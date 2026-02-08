@@ -89,7 +89,7 @@ class Contingency:
 
 def build_contingencies(app,
                        include_lines=True,
-                       include_trafos=True,
+                       include_trafos=False,
                        include_gens=True,
                        include_shunts=False) -> List[Contingency]:
     conts: List[Contingency] = []
