@@ -20,6 +20,7 @@ from matplotlib.ticker import ScalarFormatter
 import re
 import numpy as np
 import matplotlib.pyplot as plt
+from datetime import datetime
 
 
 # Add project root to path
@@ -39,7 +40,7 @@ class VSAnalysisGUI:
             root: The Tkinter root window
         """
         self.root = root
-        self.root.title("PowerFactory Voltage Stability Analysis")
+        self.root.title("Implementation and Analysis and of Voltage Stability Indices in Power Systems")
         self.root.geometry("1200x800")
 
         self.current_toolbar = None
@@ -180,6 +181,8 @@ class VSAnalysisGUI:
             if v:
                 return v
         return self.config.get("output", {}).get("folder", "C:/temp/pf_vsi_out")
+
+    
 
 
     def _build_fixed_csv_view(self, notebook: ttk.Notebook, title: str, filename: str):

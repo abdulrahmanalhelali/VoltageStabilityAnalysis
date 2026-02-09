@@ -7,6 +7,8 @@ import re
 
 import numpy as np
 import pandas as pd
+from src.pf_api.bus_filters import get_non_generator_bus_terms
+
 
 
 _OUTSERV_CANDS = ["outserv", "e:outserv"]
@@ -119,11 +121,9 @@ def _find_voltage_col(app, child, bus_obj, list_res_vars_fn=None) -> Optional[in
 
 
 def _bus_terms(app, bus_name_regex: str = r"(?i)^bus\s*\d+\b") -> List[Any]:
-    terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
-    rx = re.compile(bus_name_regex)
-    buses = [t for t in terms if rx.search(str(getattr(t, "loc_name", "") or "").strip())]
-    buses.sort(key=lambda x: str(getattr(x, "loc_name", "")))
-    return buses if buses else terms
+    # Always exclude generator buses for VSM calculations
+    return get_non_generator_bus_terms(app, bus_name_regex=bus_name_regex, include_external_grids=True)
+
 
 
 def _clean_str(x) -> Optional[str]:

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import pandas as pd
 import numpy as np
+from src.pf_api.bus_filters import get_generator_bus_names, canonical_bus_name
+
 
 
 _NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
@@ -125,6 +127,7 @@ def export_qv_run(app, qv_cmd, get_result_file_from_cmd, contingency_label: str)
       Bus, Contingency, Voltage_pu, Q_Mvar
     Assumes each ElmRes child corresponds to a bus QV curve (typical ComQvcurves output).
     """
+    gen_bus_names = get_generator_bus_names(app, include_external_grids=True)
     rc = int(qv_cmd.Execute())
     if rc != 0:
         raise RuntimeError(f"QV Execute failed rc={rc}")
@@ -144,9 +147,13 @@ def export_qv_run(app, qv_cmd, get_result_file_from_cmd, contingency_label: str)
         if n <= 0:
             continue
 
-        # bus name is usually inside child.loc_name like "Bus 5 Base Case ..."
         m = re.search(r"(?i)\bBus\s*\d+\b", getattr(child, "loc_name", "") or "")
         bus = (m.group(0).strip() if m else (getattr(child, "loc_name", "Bus?") or "Bus?"))
+        bus = canonical_bus_name(bus)
+
+        if bus in gen_bus_names:
+            continue
+
 
         for r in range(n):
             v_pu = _elmres_get(child, r, None)  # x-axis
@@ -427,6 +434,8 @@ def run_qv_all_contingencies(
 
     # ---------- run ----------
     baseline = save_network_state_fn(app)
+    
+    gen_bus_names = get_generator_bus_names(app, include_external_grids=True)
 
     cont_list = list(contingencies or [])
     if include_base_case:
@@ -471,7 +480,10 @@ def run_qv_all_contingencies(
             if n <= 0:
                 continue
 
-            bus_name = _extract_bus(getattr(child, "loc_name", ""))
+            bus_name = canonical_bus_name(_extract_bus(getattr(child, "loc_name", "")))
+            if bus_name in gen_bus_names:
+                continue
+
 
             for r in range(n):
                 v_pu = _elmres_get(child, r, None)   # x-axis

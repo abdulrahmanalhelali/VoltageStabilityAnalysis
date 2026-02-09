@@ -7,6 +7,7 @@ from src.pf_api.study_case import find_study_case_by_name, get_study_cases
 from src.pf_api.commands import get_command_by_class
 from src.pf_api.state import save_network_state, restore_network_state, copy_state_between_cases
 from src.pf_api.extract import by_name, try_attr, resolve_terminal
+from src.pf_api.bus_filters import get_non_generator_bus_terms, get_generator_bus_names
 from src.reporting.export_csv import ensure_dir, write_dicts
 from src.metrics.line_indices import compute_line_indices
 from src.studies.pf_builtin_vs import (
@@ -284,6 +285,14 @@ def main():
         log(app, f"Base load flow rc={rc}")
         if rc != 0:
             raise RuntimeError("Base load flow failed; stop.")
+        # -------------------- BUS FILTER (exclude generator buses globally) --------------------
+        gen_bus_names = get_generator_bus_names(app, include_external_grids=True)
+        non_gen_bus_terms = get_non_generator_bus_terms(app, include_external_grids=True)
+
+        log(app, f"[BUS FILTER] generator-connected buses excluded: {len(gen_bus_names)}")
+        log(app, f"[BUS FILTER] non-generator buses used: {len(non_gen_bus_terms)}")
+        # --------------------------------------------------------------------------------------
+
         test_rows = compute_line_indices(app) or []
         log(app, f"[LineIdx] Base compute_line_indices() rows = {len(test_rows)}")
         if test_rows:
@@ -356,15 +365,8 @@ def main():
                             if not children:
                                 log(app, "[PV] No ElmRes children found -> cannot export PV")
                             else:
-                                # Limit to buses that look like "Bus 1", "Bus 2", ...
-                                terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
-                                bus_terms = []
-                                for t in terms:
-                                    name = getattr(t, "loc_name", "") or ""
-                                    if re.match(r"(?i)^bus\s*\d+\b", name.strip()):
-                                        bus_terms.append(t)
-
-                                bus_terms = sorted(bus_terms, key=lambda x: getattr(x, "loc_name", ""))
+                                # Use only NON-generator buses everywhere (PV export)
+                                bus_terms = non_gen_bus_terms
 
                                 all_pv_data = []
 
@@ -583,14 +585,16 @@ def main():
                             #   x-axis = Voltage (pu)  -> GetValue(row)  (no col)
                             #   y-axis = Q (Mvar)      -> GetValue(row, 0)
 
+                            bus_name, cont_name = parse_bus_contingency(child.loc_name)
+                            if bus_name in gen_bus_names:
+                                continue
+
                             for r in range(n_rows):
                                 v_pu = _elmres_get(child, r, None)   # x-axis
                                 q_mv = _elmres_get(child, r, 0)      # only curve column
-
                                 if v_pu is None or q_mv is None:
                                     continue
 
-                                bus_name, cont_name = parse_bus_contingency(child.loc_name)
                                 all_qv_data.append({
                                     "Bus": bus_name,
                                     "Contingency": cont_name,
@@ -598,6 +602,7 @@ def main():
                                     "Q_Mvar": q_mv,
                                     "Voltage_pu": v_pu,
                                 })
+
 
 
 
