@@ -1026,7 +1026,12 @@ class VSAnalysisGUI:
             piv = piv.loc[worst_bus_val.sort_values(ascending=True).index]
 
             if plot_kind == "Heatmap (buses x contingencies)":
-                fig = self._plot_metric_heatmap(piv, title="VQVI Heatmap (Buses x Contingencies)", cbar_label="VQVI (smaller = worse)")
+                fig = self._plot_metric_heatmap(
+                    piv,
+                    title="VQVI Heatmap (Buses x Contingencies)",
+                    cbar_label="VQVI (smaller = worse)",
+                    good_is_low=False,   # higher is better -> dark blue should mean good
+                )
             elif plot_kind == "Worst contingency per bus/line":
                 fig = self._plot_metric_worstcase_per_bus(piv, metric_name="VQVI")
             elif plot_kind == "Worst bus/line per contingency":
@@ -1065,7 +1070,13 @@ class VSAnalysisGUI:
             piv = piv.loc[worst_bus_val.sort_values(ascending=True).index]
 
             if plot_kind == "Heatmap (buses x contingencies)":
-                fig = self._plot_metric_heatmap(piv, title=f"VSM Heatmap (Buses x Contingencies) [{vsm_col}]", cbar_label=f"{vsm_col} (smaller = worse)")
+                fig = self._plot_metric_heatmap(
+                    piv,
+                    title=f"VSM Heatmap (Buses x Contingencies) [{vsm_col}]",
+                    cbar_label=f"{vsm_col} (smaller = worse)",
+                    good_is_low=False,   # higher is better -> dark blue should mean good
+                )
+
             elif plot_kind == "Worst contingency per bus/line":
                 fig = self._plot_metric_worstcase_per_bus(piv, metric_name=vsm_col)
             elif plot_kind == "Worst bus/line per contingency":
@@ -1256,17 +1267,48 @@ class VSAnalysisGUI:
         fig.tight_layout()
         return fig
 
+    def _get_heatmap_cmap(self, good_is_low: bool = True):
+        """
+        Heatmap colormap so that:
+        - good_is_low=True  -> low values are GOOD (dark blue), high are BAD (warm)
+        - good_is_low=False -> high values are GOOD (dark blue), low are BAD (warm)
+        """
+        name = "viridis" if good_is_low else "viridis_r"
+        try:
+            cmap = plt.colormaps[name]   # Matplotlib >= 3.7/3.8
+        except Exception:
+            cmap = plt.get_cmap(name)    # fallback
 
-    def _plot_metric_heatmap(self, piv: pd.DataFrame, title: str, cbar_label: str) -> Figure:
+        # Make NaNs look neutral (not scary-black)
+        try:
+            cmap = cmap.copy()
+            cmap.set_bad("#eeeeee")
+        except Exception:
+            pass
+
+        return cmap
+
+
+    def _plot_metric_heatmap(
+        self,
+        piv: pd.DataFrame,
+        title: str,
+        cbar_label: str,
+        good_is_low: bool = True,
+    ) -> Figure:
         buses = piv.index.astype(str).tolist()
         conts = piv.columns.astype(str).tolist()
-        mat = piv.values
+
+        # Robust numeric + handle NaNs nicely
+        arr = piv.to_numpy(dtype=float, copy=True)
+        mat = np.ma.masked_invalid(arr)
 
         fig = Figure(figsize=(18, 7), dpi=100)
         ax = fig.add_subplot(111)
 
-        # make colormap explicit (avoids version-dependent defaults)
-        im = ax.imshow(mat, aspect="auto", interpolation="nearest", cmap="viridis")
+        cmap = self._get_heatmap_cmap(good_is_low=good_is_low)
+
+        im = ax.imshow(mat, aspect="auto", interpolation="nearest", cmap=cmap)
         cb = fig.colorbar(im, ax=ax, shrink=0.9, pad=0.02)
         cb.set_label(cbar_label)
 
@@ -1287,6 +1329,7 @@ class VSAnalysisGUI:
 
         fig.tight_layout()
         return fig
+
 
 
     def _plot_vqvi_heatmap(self, piv: pd.DataFrame) -> Figure:
