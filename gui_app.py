@@ -182,7 +182,71 @@ class VSAnalysisGUI:
                 return v
         return self.config.get("output", {}).get("folder", "C:/temp/pf_vsi_out")
 
-    
+    def _suggest_plot_image_name(self, prefix: str = "plot") -> str:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # Try to include context from the Plot tab (if available)
+        ptype = getattr(self, "plot_type_var", None)
+        ptype = ptype.get() if ptype else "plot"
+
+        cont = getattr(self, "contingency_var", None)
+        cont = cont.get().strip() if cont else "BaseCase"
+        cont = re.sub(r"[^\w\-]+", "_", cont)
+
+        bus = getattr(self, "scenario_var", None)
+        bus = bus.get().strip() if bus else "all"
+        bus = re.sub(r"[^\w\-]+", "_", bus)
+
+        return f"{prefix}_{ptype}_{bus}_{cont}_{ts}.png"
+
+
+    def _save_canvas_figure_as_image(self, canvas, prefix: str) -> None:
+        if canvas is None:
+            messagebox.showinfo("No plot", "Generate a plot first.")
+            return
+
+        fig = canvas.figure
+        try:
+            fig.canvas.draw_idle()
+        except Exception:
+            pass
+
+        out_dir = Path(self._get_output_dir())
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        suggested = self._suggest_plot_image_name(prefix=prefix)
+
+        path = filedialog.asksaveasfilename(
+            title="Save plot image",
+            initialdir=str(out_dir),
+            initialfile=suggested,
+            defaultextension=".png",
+            filetypes=[
+                ("PNG image", "*.png"),
+                ("PDF", "*.pdf"),
+                ("SVG", "*.svg"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+
+        try:
+            fig.savefig(path, dpi=300, bbox_inches="tight")
+            self.status_var.set(f"Saved plot image: {path}")
+        except Exception as e:
+            messagebox.showerror("Save failed", f"Could not save image:\n{type(e).__name__}: {e}")
+
+
+    def save_main_plot_image(self) -> None:
+        self._save_canvas_figure_as_image(self._plot_canvas, prefix="plot")
+
+
+    def save_comparison_plot_image(self) -> None:
+        self._save_canvas_figure_as_image(self._compare_canvas, prefix="compare")
 
 
     def _build_fixed_csv_view(self, notebook: ttk.Notebook, title: str, filename: str):
@@ -877,16 +941,28 @@ class VSAnalysisGUI:
         w.grid(row=0, column=0, sticky="nsew")
 
         # IMPORTANT: pack_toolbar=False so it doesn't auto-pack somewhere else
+        # Toolbar row: toolbar on left, screenshot button on right
+        toolbar_row = ttk.Frame(self.plot_holder)
+        toolbar_row.grid(row=1, column=0, sticky="ew")
+        toolbar_row.columnconfigure(0, weight=1)
+
         try:
-            tb = NavigationToolbar2Tk(canvas, self.plot_holder, pack_toolbar=False)
+            tb = NavigationToolbar2Tk(canvas, toolbar_row, pack_toolbar=False)
         except TypeError:
-            # fallback for older Matplotlib
-            tb = NavigationToolbar2Tk(canvas, self.plot_holder)
+            tb = NavigationToolbar2Tk(canvas, toolbar_row)
 
         tb.update()
-        tb.grid(row=1, column=0, sticky="ew")
+        # Pack toolbar inside toolbar_row
+        tb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(
+            toolbar_row,
+            text="📷 Screenshot",
+            command=self.save_main_plot_image
+        ).pack(side=tk.RIGHT, padx=(8, 0))
 
         canvas.draw()
+
 
         self.current_toolbar = tb
         self.current_plot_widget = w
@@ -1650,13 +1726,23 @@ class VSAnalysisGUI:
         w = canvas.get_tk_widget()
         w.grid(row=0, column=0, sticky="nsew")
 
-        # IMPORTANT: pack_toolbar=False so it doesn't auto-pack
-        self.compare_current_toolbar = NavigationToolbar2Tk(canvas, self.compare_holder, pack_toolbar=False)
+        toolbar_row = ttk.Frame(self.compare_holder)
+        toolbar_row.grid(row=1, column=0, sticky="ew")
+        toolbar_row.columnconfigure(0, weight=1)
+
+        self.compare_current_toolbar = NavigationToolbar2Tk(canvas, toolbar_row, pack_toolbar=False)
         self.compare_current_toolbar.update()
-        self.compare_current_toolbar.grid(row=1, column=0, sticky="ew")
+        self.compare_current_toolbar.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(
+            toolbar_row,
+            text="📷 Screenshot",
+            command=self.save_comparison_plot_image
+        ).pack(side=tk.RIGHT, padx=(8, 0))
 
         canvas.draw()
         self.compare_current_plot_widget = w
+
 
         # --- Make the figure follow the available widget size ---
         self._cmp_resize_job = None
