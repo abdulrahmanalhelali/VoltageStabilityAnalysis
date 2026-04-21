@@ -1,4 +1,4 @@
-# Quick Start (Supervisor)
+# Quick Start
 
 This document explains the minimum steps to run the project end-to-end.
 
